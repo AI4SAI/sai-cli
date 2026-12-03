@@ -47,11 +47,14 @@ No daemon, hierarchy cache, credential or authorization service is added.
 
 JSON is the default; human tables and JSON use the same normalized observation.
 There is no default row truncation. Explicit `--limit` (1–100000) reports
-`has_more`; no cursor or cached snapshot is implied. The native process has a
-10-second default deadline, adjustable with `--timeout` before or after the
-command, at most 120 seconds. Stdout is bounded to 32 MiB, diagnostics to 64 KiB.
-Oversized results require narrower filters. Malformed rows fail the read rather
-than disappearing from a successful queue.
+`has_more`; no cursor or cached snapshot is implied. The queue read has a
+60-second default deadline. Other native reads default to 10 seconds. An explicit
+`--timeout` before or after the command applies to both, up to 120 seconds.
+The reader requests compact JSON and processes one
+job at a time. The 32 MiB bound applies to an individual job or header value.
+Queue length has no aggregate byte limit. Diagnostics are bounded to 64 KiB.
+Incomplete documents, malformed rows and failed native commands produce no
+partial queue.
 
 ## JSON envelope
 
@@ -62,7 +65,7 @@ than disappearing from a successful queue.
 | `cluster` | Cluster reported by Slurm, not an inferred Portal site |
 | `actor` | Effective Unix `uid` and NSS `user` |
 | `filters` | Effective nullable `users`, `accounts`, `partition`, `qos`, `states`; subtree reads additionally identify `account_root`, with resolved accounts in `accounts` |
-| `observed_at` | UTC observation completion time |
+| `observed_at` | UTC time when the first job was read, or when an empty queue was confirmed |
 | `items`, `count` | Allowlisted job rows and number returned |
 | `has_more` | Explicit limit omitted matching rows |
 | `warning_count` | Native warning count; raw diagnostics are not exposed |

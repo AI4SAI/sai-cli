@@ -56,7 +56,16 @@ elif mode == "failure":
     print("provider-private-detail", file=sys.stderr)
     raise SystemExit(1)
 elif mode == "oversize":
-    sys.stdout.write("x" * 1000000)
+    sys.stdout.write('{"jobs":[{"environment":"' + "x" * 1000000 + '"}]}')
+elif mode == "large":
+    payload = json.loads(Path(os.environ["NATIVE_PAYLOAD"]).read_text())
+    job = payload.pop("jobs")[0]
+    job["standard_output"] = "x" * 6144
+    sys.stdout.write('{"jobs":[')
+    for job_id in range(1, 6002):
+        job["job_id"] = job_id
+        sys.stdout.write(("," if job_id > 1 else "") + json.dumps(job))
+    sys.stdout.write("]," + json.dumps(payload)[1:])
 elif mode == "malformed":
     print("provider-private-detail")
 else:
@@ -131,6 +140,32 @@ def test_native_alias_filter_semantics(native_client, arguments, expected):
     assert invoke(env, "jobs", "local", *arguments)[0] == 0
     call = json.loads(Path(env["NATIVE_CALL"]).read_text())
     assert call["argv"] == ["--json", "--local", *expected]
+
+
+def test_all_jobs_table_returns_every_job_above_the_old_capture_limit(native_client):
+    env, _, _ = native_client
+    env["NATIVE_SCENARIO"] = "large"
+    code, table, errors = invoke(env, "jobs", "local", "--format", "table", "--user", "*")
+    assert code == 0 and not errors
+    ids = [int(fields[0]) for fields in map(str.split, table.splitlines()) if fields and fields[0].isdecimal()]
+    assert sorted(ids) == list(range(1, 6002))
+
+
+def test_job_stream_handles_split_utf8_and_rejects_incomplete_observations(native_job):
+    from sai_cli.errors import ContractError
+    from sai_cli.native_job_stream import read_job_document
+
+    native_job["name"] = "run \N{GREEK SMALL LETTER PI}, { \"jobs\": [] }"
+    payload = {"jobs": [native_job], "version": 1.25e20, "meta": {"slurm": {"cluster": "cluster-a"}},
+               "warnings": [], "errors": []}
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    rows = []
+    assert read_job_document((data[i:i+1] for i in range(len(data))), rows.append,
+                             max_record_bytes=65536) == ("cluster-a", 0)
+    assert rows == [native_job]
+    for broken in (data[:-1], data + b"!", data[:-1] + b',"jobs":[]}', data.replace(b'}],', b'},],', 1)):
+        with pytest.raises(ContractError):
+            read_job_document([broken], lambda row: None, max_record_bytes=65536)
 
 
 def test_arguments_are_data_not_shell_source(native_client, tmp_path):

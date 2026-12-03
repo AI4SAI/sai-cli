@@ -264,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     local_parser = job_commands.add_parser("local", help="query this host's Slurm directly, without Portal login")
     local_parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS,
-                              help="native query deadline in seconds (default: 10)")
+                              help="native query deadline in seconds (default: 60 for the queue, 10 for other reads)")
     _add_local_job_arguments(local_parser)
     local_parser.add_argument("--job-id", help="inspect one native job allocation, including CPU/GPU IDs")
     local_parser.add_argument("--with-interconnect", action="store_true",
