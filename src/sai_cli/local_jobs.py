@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -12,12 +13,14 @@ import time
 from typing import Any, Mapping, TextIO
 
 from sai_compute_restrictions import association_read_command, read_job_contexts
+from . import native_process
 from .contracts import JobItem, short_job_state
 from .errors import ConfigError, ContractError, UnavailableError
+from .native_job_stream import read_job_document
 from .native_process import read_native_json
 from .native_values import (invalid_native as _invalid, native_number as _number,
                             native_text as _text, local_options, native_environment,
-                            native_header, native_user)
+                            native_user)
 from .render import _duration
 from .render import _line, _truncate
 from .job_reasons import job_reason
@@ -123,7 +126,7 @@ class LocalJobs:
                 "has_more": self.has_more, "warning_count": self.warning_count}
 
 
-def _account_context(items: tuple[JobItem, ...], *, raw_jobs: list[dict], cluster: str,
+def _account_context(items: tuple[JobItem, ...], *, association_ids: list[object], cluster: str,
                      environ: Mapping[str, str], timeout: float,
                      stderr: TextIO | None = None) -> tuple[JobItem, ...]:
     deadline = time.monotonic() + timeout
@@ -135,8 +138,8 @@ def _account_context(items: tuple[JobItem, ...], *, raw_jobs: list[dict], cluste
         return read_native_json(association_read_command(cluster, ids), environ=environ, timeout=remaining)
 
     try:
-        contexts = read_job_contexts([item.values for item in items],
-            [raw.get("association_id") for raw in raw_jobs], cluster=cluster, fetch=fetch)
+        contexts = read_job_contexts([item.values for item in items], association_ids,
+                                     cluster=cluster, fetch=fetch)
     except (OSError, ValueError, RecursionError, ContractError, UnavailableError):
         (sys.stderr if stderr is None else stderr).write(
             "WARNING [account_restrictions_unavailable]: SAI account context is unavailable.\n")
@@ -173,29 +176,34 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
     argv = ["squeue", "--json", "--local"]
     options = {"users": "user", "accounts": "account", "partition": "partition", "qos": "qos", "states": "states"}
     argv.extend(f"--{options[key]}={value}" for key, value in filters.items() if value is not None)
-    payload = read_native_json(argv, environ=native_env, timeout=timeout)
-    cluster, warning_count = native_header(payload)
+    entries: list[tuple[JobItem, object]] = []
+    observed_at = None
+
+    def add_job(raw: Any) -> None:
+        nonlocal observed_at
+        if observed_at is None:
+            observed_at = datetime.now(timezone.utc).replace(microsecond=0)
+        item = _item(raw, observed=int(observed_at.timestamp()))
+        entries.append((item, raw.get("association_id")))
+
+    queue_env = {**native_env, "SLURM_JSON": "compact"}
+    queue_timeout = 60.0 if args.timeout is None else timeout
+    with closing(native_process.native_output_chunks(argv, environ=queue_env, timeout=queue_timeout)) as chunks:
+        cluster, warning_count = read_job_document(chunks, add_job, max_record_bytes=native_process.MAX_NATIVE_BYTES)
+    if observed_at is None:
+        observed_at = datetime.now(timezone.utc).replace(microsecond=0)
     if subtree:
-        if cluster != expected_cluster:
+        if cluster != expected_cluster or not {item.values["slurm_account"] for item, _ in entries}.issubset(accounts):
             raise _invalid()
         filters["account_root"] = account_root
-    if not isinstance(payload.get("jobs"), list):
-        raise _invalid()
-    observed_at = datetime.now(timezone.utc).replace(microsecond=0)
-    entries = [(raw, _item(raw, observed=int(observed_at.timestamp()))) for raw in payload["jobs"]]
-    items = tuple(item for _raw, item in entries)
-    if subtree and not {item.values["slurm_account"] for item in items}.issubset(accounts):
-        raise _invalid()
     # One display order for JSON and humans, matching the familiar state groups.
     order = {"R": 0, "PD": 1, "CG": 2, "S": 3}
-    entries.sort(key=lambda pair: (order.get(pair[1].values["state"], 4),
-        -(pair[1].values["run_wait_seconds"] or 0), -(pair[1].values["priority"] or 0), pair[1].canonical_id))
-    items = tuple(item for _raw, item in entries)
-    has_more = args.limit is not None and len(items) > args.limit
+    entries.sort(key=lambda pair: (order.get(pair[0].values["state"], 4),
+        -(pair[0].values["run_wait_seconds"] or 0), -(pair[0].values["priority"] or 0), pair[0].canonical_id))
+    has_more = args.limit is not None and len(entries) > args.limit
     if args.limit is not None:
-        items = items[:args.limit]
         entries = entries[:args.limit]
-    items = _account_context(items, raw_jobs=[raw for raw, _item_value in entries],
+    items = _account_context(tuple(item for item, _ in entries), association_ids=[assoc for _, assoc in entries],
         cluster=cluster, environ=native_env, timeout=timeout, stderr=stderr)
     return LocalJobs(cluster=cluster, actor=actor, uid=os.geteuid(), filters=filters,
                      observed_at=observed_at.isoformat().replace("+00:00", "Z"), items=items,

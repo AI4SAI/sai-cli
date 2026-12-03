@@ -6,6 +6,8 @@ import json
 import selectors
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from typing import Any, Mapping, Sequence
 
 from .errors import ContractError, UnavailableError
@@ -14,8 +16,8 @@ from .errors import ContractError, UnavailableError
 MAX_NATIVE_BYTES = 32 * 1024 * 1024
 
 
-def read_native_output(argv: Sequence[str], *, environ: Mapping[str, str], timeout: float,
-                       max_output_bytes: int | None = None, reject_stderr: bool = False) -> bytes:
+def native_output_chunks(argv: Sequence[str], *, environ: Mapping[str, str], timeout: float,
+                         reject_stderr: bool = False) -> Iterator[bytes]:
     """Run one native client, without a shell, privilege change or HTTP fallback."""
     try:
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -26,8 +28,6 @@ def read_native_output(argv: Sequence[str], *, environ: Mapping[str, str], timeo
     except OSError as exc:
         raise UnavailableError("the native client could not be started", code="native_query_failed") from exc
 
-    output = bytearray()
-    output_limit = MAX_NATIVE_BYTES if max_output_bytes is None else max_output_bytes
     stderr_bytes = 0
     deadline = time.monotonic() + timeout
     try:
@@ -44,10 +44,7 @@ def read_native_output(argv: Sequence[str], *, environ: Mapping[str, str], timeo
                     if not chunk:
                         selector.unregister(key.fileobj)
                     elif key.data == "stdout":
-                        output.extend(chunk)
-                        if len(output) > output_limit:
-                            raise UnavailableError("the native response is too large; narrow the query",
-                                                   code="native_response_too_large")
+                        yield chunk
                     else:
                         stderr_bytes += len(chunk)
                         if stderr_bytes > 65536:
@@ -71,6 +68,17 @@ def read_native_output(argv: Sequence[str], *, environ: Mapping[str, str], timeo
         if process.stderr is not None:
             process.stderr.close()
 
+
+def read_native_output(argv: Sequence[str], *, environ: Mapping[str, str], timeout: float,
+                       max_output_bytes: int | None = None, reject_stderr: bool = False) -> bytes:
+    output = bytearray()
+    limit = MAX_NATIVE_BYTES if max_output_bytes is None else max_output_bytes
+    with closing(native_output_chunks(argv, environ=environ, timeout=timeout, reject_stderr=reject_stderr)) as chunks:
+        for chunk in chunks:
+            output.extend(chunk)
+            if len(output) > limit:
+                raise UnavailableError("the native response is too large; narrow the query",
+                                       code="native_response_too_large")
     return bytes(output)
 
 
