@@ -14,5 +14,7 @@ recursive-include packaging/login-node *.txt
 include packaging/login-node/sai
 include packaging/login-node/config.toml.example
 recursive-include site *.tcl
+recursive-include site/native-jobs *
 recursive-include tests *.py
+include tests/native_jobs_fixture.c
 prune archive

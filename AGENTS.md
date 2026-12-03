@@ -68,9 +68,11 @@
 
 - Python 3.11+ is required.
 - The batch CLI has no third-party runtime dependency.
-- `sai jobs local` uses one bounded native `squeue --json --local` call before
+- `sai jobs local` uses one bounded native queue read before
   HTTP/config/auth initialization. UID-based native visibility differs from
   Portal scope; `contracts/native-jobs/v1/README.md` owns its filter/JSON contract.
+  Shared site builds can use the architecture-matched Slurm library reader;
+  portable installations use `squeue --json --local`.
   Shared `stat_job` and `stat_job_all` wrappers use that same implementation.
   Their deployment is a separate one-time shared-entry migration.
 - `sai resources local` shares the native process/value boundary and uses one

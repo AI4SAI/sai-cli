@@ -1,5 +1,11 @@
 # Runtime Design
 
+Shared site builds can include `libexec/<architecture>/sai-slurm-jobs` to read
+queue list fields through the site's installed Slurm library. Job lists report
+`source=libslurm` when using it. Portable installs retain `source=squeue`.
+The [native reader](../site/native-jobs/README.md) is built and qualified for
+the site's Slurm major version, independently of the pure-Python wheel.
+
 Status: HTTP/native queries and the first management action are deployed.
 The default-account change/restore flow is verified on an independent Linux
 client; broader management and platform coverage remain open.

@@ -7,6 +7,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
+from pathlib import Path
+import platform
 import re
 import sys
 import time
@@ -17,7 +19,7 @@ from . import native_process
 from .contracts import JobItem, short_job_state
 from .errors import ConfigError, ContractError, UnavailableError
 from .native_job_stream import read_job_document
-from .native_process import read_native_json
+from .native_process import read_native_json, read_native_output
 from .native_values import (invalid_native as _invalid, native_number as _number,
                             native_text as _text, local_options, native_environment,
                             native_user)
@@ -117,9 +119,10 @@ class LocalJobs:
     items: tuple[JobItem, ...]
     has_more: bool
     warning_count: int
+    source: str = "squeue"
 
     def as_dict(self) -> dict[str, Any]:
-        return {"schema_version": "native.jobs/v1", "source": "squeue", "authority": "native",
+        return {"schema_version": "native.jobs/v1", "source": self.source, "authority": "native",
                 "cluster": self.cluster, "actor": {"user": self.actor, "uid": self.uid},
                 "filters": self.filters, "observed_at": self.observed_at,
                 "items": [item.as_dict() for item in self.items], "count": len(self.items),
@@ -173,16 +176,34 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
         from .native_account_tree import account_tree
         expected_cluster, accounts = account_tree(account_root, environ=native_env, timeout=timeout)
         filters["accounts"] = ",".join(accounts)
-    argv = ["squeue", "--json", "--local"]
+    helper = Path(__file__).resolve().parents[2] / "libexec" / platform.machine() / "sai-slurm-jobs"
+    library_reader = helper.is_file()
+    if library_reader:
+        version = read_native_output(["squeue", "--version"], environ=native_env,
+                                     timeout=timeout, max_output_bytes=1024)
+        library_reader = re.fullmatch(rb"slurm 26\.05\.[^\s]+\n?", version) is not None
+    argv = [str(helper) if library_reader else "squeue", "--json", "--local"]
     options = {"users": "user", "accounts": "account", "partition": "partition", "qos": "qos", "states": "states"}
     argv.extend(f"--{options[key]}={value}" for key, value in filters.items() if value is not None)
     entries: list[tuple[JobItem, object]] = []
     observed_at = None
+    usernames: dict[int, str] = {}
 
     def add_job(raw: Any) -> None:
         nonlocal observed_at
         if observed_at is None:
             observed_at = datetime.now(timezone.utc).replace(microsecond=0)
+        if library_reader:
+            import pwd
+            uid = _number(raw.get("user_id")) if isinstance(raw, dict) else None
+            if uid is None:
+                raise _invalid()
+            if uid not in usernames:
+                try:
+                    usernames[uid] = pwd.getpwuid(uid).pw_name
+                except KeyError:
+                    usernames[uid] = ""
+            raw["user_name"] = usernames[uid]
         item = _item(raw, observed=int(observed_at.timestamp()))
         entries.append((item, raw.get("association_id")))
 
@@ -207,7 +228,8 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
         cluster=cluster, environ=native_env, timeout=timeout, stderr=stderr)
     return LocalJobs(cluster=cluster, actor=actor, uid=os.geteuid(), filters=filters,
                      observed_at=observed_at.isoformat().replace("+00:00", "Z"), items=items,
-                     has_more=has_more, warning_count=warning_count)
+                     has_more=has_more, warning_count=warning_count,
+                     source="libslurm" if library_reader else "squeue")
 
 
 def render_local_jobs(result: LocalJobs) -> str:

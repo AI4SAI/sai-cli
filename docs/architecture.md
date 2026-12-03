@@ -425,6 +425,12 @@ A failure in either source must not fall back to a broader read.
 
 ## Package boundaries
 
+The shared site runtime can bundle an architecture-matched native queue reader
+linked to its installed Slurm client library. It projects list fields before
+JSON serialization. The Python wheel remains portable and uses the installed
+`squeue` when no matching companion is present. Both feed the same normalized
+list, sorting, account context and rendering.
+
 The batch CLI has no third-party runtime dependency. It uses Python 3.11+
 standard-library HTTP, JSON, TOML and filesystem primitives. The optional
 `tui` extra contains Textual and Rich. The focused query app owns keyboard,
