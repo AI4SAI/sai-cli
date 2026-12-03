@@ -11,6 +11,7 @@ import gzip
 import io
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import stat
 import subprocess
@@ -93,6 +94,7 @@ def _source_files(root: Path = REPO_ROOT) -> list[Path]:
     ))
     paths.extend(sorted((root / "packaging/login-node").glob("*-requirements.txt")))
     paths.extend(sorted((root / "src" / "sai_cli").rglob("*.py")))
+    paths.extend(sorted((root / "site/native-jobs").glob("*")))
     if any(not path.is_file() or path.is_symlink() for path in paths):
         raise RuntimeError("login-node package source set is incomplete or unsafe")
     return sorted(set(paths))
@@ -204,7 +206,8 @@ def _public_umask():
         os.umask(previous)
 
 
-def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False) -> tuple[Path, Path]:
+def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False,
+          slurm_include_dir: Path | None = None) -> tuple[Path, Path]:
     """Build the package from the exact committed HEAD snapshot.
 
     ``allow_dirty`` exists for local tests and diagnostics only.  Even when it
@@ -218,6 +221,8 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
     )
     if with_tui:
         version += ".tui"
+    if slurm_include_dir is not None:
+        version += ".slurm-" + platform.machine().replace("_", "-")
     # Validate the checkout-side package inputs before creating the archive.
     _source_files()
     output_dir = output_dir.resolve()
@@ -267,6 +272,23 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
         for path in release.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
 
+        native_reader = None
+        if slurm_include_dir is not None:
+            native_source = source_dir / "site/native-jobs"
+            helper = release.parent / "libexec" / platform.machine() / "sai-slurm-jobs"
+            helper.parent.mkdir(parents=True)
+            subprocess.run([
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie",
+                "-I", str(slurm_include_dir.resolve()), str(native_source / "sai-slurm-jobs.c"),
+                "-lslurm", "-o", str(helper),
+            ], check=True, env=build_environment)
+            helper.chmod(0o755)
+            native_reader = json.loads(subprocess.check_output([str(helper), "--version"], text=True))
+            native_reader["architecture"] = platform.machine()
+            for name in ("sai-slurm-jobs.c", "README.md", "COPYING"):
+                _write(release.parent / "share/native-jobs" / name, (native_source / name).read_bytes(), mode=0o644)
+            _write(release.parent / "share/native-jobs/LICENSE", (source_dir / "LICENSE").read_bytes(), mode=0o644)
+
         wrapper = (source_dir / "packaging/login-node/sai").read_text(encoding="utf-8")
         wrapper = wrapper.replace("@SAI_CLI_PYTHONPATH@", f"/opt/sai/{release_rel.as_posix()}")
         _write(shared / "cli/releases" / version / "bin/sai", wrapper, mode=0o755)
@@ -296,7 +318,7 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
                 info.uid = info.gid = 0
                 info.uname = info.gname = "root"
                 info.mtime = timestamp
-                info.mode = 0o755 if path.is_dir() or path.name in {"sai", "stat_job", "stat_job_all", "stat_gpu", "stat_cpu"} else 0o644
+                info.mode = 0o755 if path.is_dir() or path.name in {"sai", "stat_job", "stat_job_all", "stat_gpu", "stat_cpu", "sai-slurm-jobs"} else 0o644
                 if path.is_file():
                     with path.open("rb") as content:
                         archive.addfile(info, content)
@@ -328,6 +350,7 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
             "wheel_filename": wheel.name,
             "wheel_sha256": _sha256(wheel),
             "runtime_dependencies": dependencies,
+            "native_job_reader": native_reader,
             "credential_files": [],
             "installed_files": installed_files,
             "activation_entrypoint": "/opt/sai/bin/sai",
@@ -400,8 +423,10 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "dist" / "deb")
     parser.add_argument("--allow-dirty", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--with-tui", action="store_true", help="bundle the pinned terminal UI dependencies in the shared release")
+    parser.add_argument("--slurm-include-dir", type=Path, help="build the native queue reader against installed Slurm 26.05 headers and library")
     args = parser.parse_args()
-    artifact, manifest = build(output_dir=args.output_dir, allow_dirty=args.allow_dirty, with_tui=args.with_tui)
+    artifact, manifest = build(output_dir=args.output_dir, allow_dirty=args.allow_dirty, with_tui=args.with_tui,
+                              slurm_include_dir=args.slurm_include_dir)
     print(f"SAI_CLI_DEB={artifact}")
     print(f"SAI_CLI_DEB_MANIFEST={manifest}")
     print(f"SAI_CLI_DEB_SHA256={_sha256(artifact)}")

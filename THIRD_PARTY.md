@@ -20,6 +20,12 @@ Slurm and Lustre commands are external native programs. The wheel includes
 neither their source nor binaries. Local queries call installed native tools
 under the user's Unix authority; they do not redistribute an HPC runtime.
 
+An optional shared-site queue reader links to the site's existing Slurm
+library. Its Apache-2.0 source and the combined executable's GPL-3.0-or-later
+terms are documented in [site/native-jobs](site/native-jobs/README.md). The
+shared archive carries that source and both notices. The Python wheel excludes
+the native executable.
+
 ## Optional terminal dependencies
 
 The optional UI uses the pinned distributions below. A normal `pip` install

@@ -14,9 +14,11 @@ SELF = Path(__file__).resolve()
 TEXT_SUFFIXES = {
     "",
     ".bash",
+    ".c",
     ".cfg",
     ".example",
     ".html",
+    ".h",
     ".ini",
     ".json",
     ".lua",

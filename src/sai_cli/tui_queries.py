@@ -181,6 +181,7 @@ class Queries:
                 command += ["-A", request.selection.removeprefix("account:"), "--with-subaccounts"]
             data = await self._command(command)
             return LocalJobs(cluster=data["cluster"], actor=data["actor"]["user"], uid=data["actor"]["uid"],
+                source=data["source"],
                 filters=data["filters"], observed_at=data["observed_at"], has_more=data["has_more"], warning_count=data["warning_count"],
                 items=tuple(JobItem.from_payload(row, request_id="native-squeue", text_limits={key: 16384 for key in row}) for row in data["items"]))
         if request.view in {"gpu", "cpu"}:

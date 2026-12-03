@@ -1,7 +1,11 @@
 # Local native jobs
 
-`sai jobs local` runs one `squeue --json --local` under the caller's Unix
-identity. This is a local command contract, not a Portal route or capability.
+`sai jobs local` reads the queue under the caller's Unix identity. Shared site
+builds may include the architecture-matched `sai-slurm-jobs` companion, which
+reads only list fields from the installed Slurm library. Other installations
+run `squeue --json --local`. Both use the same projection, filters and display.
+The native companion's build and version boundary is documented in
+[its source directory](../../../site/native-jobs/README.md).
 The installed native environment selects the cluster. No SAI configuration,
 token, account-summary request or gateway is needed. Explicit remote connection
 options are rejected; an unavailable native client never triggers an API fallback.
@@ -39,10 +43,11 @@ Expansion reads local cluster metadata with `scontrol --json ping`, then uses
 native visibility applies. Lineage validates whole ancestor components; name
 prefixes and Portal membership are not used. Missing/incomplete hierarchy fails
 rather than falling back to a root-only or unfiltered queue. One subsequent
-`squeue --json --local --account=...` reads the resolved accounts. Its cluster
+native queue query reads the resolved accounts. Its cluster
 and returned job accounts must match that scope. Association output is bounded
 to 1 MiB and each native process uses the configured timeout. These extra reads
-only accompany `--with-subaccounts`; normal queries retain one native call.
+only accompany `--with-subaccounts`. The library reader additionally resolves
+the cluster name from the controller configuration when the queue is empty.
 No daemon, hierarchy cache, credential or authorization service is added.
 
 JSON is the default; human tables and JSON use the same normalized observation.
@@ -61,7 +66,7 @@ partial queue.
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | `native.jobs/v1` |
-| `source`, `authority` | `squeue`, `native` |
+| `source`, `authority` | `squeue` or `libslurm`, and `native` |
 | `cluster` | Cluster reported by Slurm, not an inferred Portal site |
 | `actor` | Effective Unix `uid` and NSS `user` |
 | `filters` | Effective nullable `users`, `accounts`, `partition`, `qos`, `states`; subtree reads additionally identify `account_root`, with resolved accounts in `accounts` |
