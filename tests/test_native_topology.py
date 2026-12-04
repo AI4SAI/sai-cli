@@ -41,7 +41,17 @@ else:
 
 
 def test_local_allocation_shares_native_projection_and_only_reads_allocated_nodes(topology_client, monkeypatch):
-    env, _, _ = topology_client
+    env, path, payload = topology_client
+    job = payload['jobs'][0]
+    job['cpus']['number'] = 12
+    job['gres_detail'][1] = 'gpu:example:2(IDX:0,2)'
+    second = job['job_resources']['nodes']['allocation'][1]
+    second['cpus']['count'] = 4
+    second['memory']['allocated'] = 8192
+    for socket in second['sockets']:
+        for core in socket['cores']:
+            core['status'] = ['ALLOCATED'] if core['index'] == 0 else ['UNALLOCATED']
+    path.write_text(json.dumps(payload))
     monkeypatch.setattr('sai_cli.config.resolve_settings', lambda *args: pytest.fail('local topology reached Portal'))
     code, text, error = invoke(env, 'jobs', 'local', '--job-id', '42')
     assert code == 0 and not error, error
@@ -52,6 +62,10 @@ def test_local_allocation_shares_native_projection_and_only_reads_allocated_node
     assert result['allocation']['nodes'][0]['gres'][0]['indices'] == [1,3]
     assert result['allocation']['nodes'][0]['cpus'] == 8
     assert result['allocation']['nodes'][0]['memory_mib'] == 16384
+    assert result['allocation']['nodes'][1]['cpu_ids'] == [0,1,8,9]
+    assert result['allocation']['nodes'][1]['gres'][0]['indices'] == [0,2]
+    assert result['allocation']['nodes'][1]['cpus'] == 4
+    assert result['allocation']['nodes'][1]['memory_mib'] == 8192
     calls=[json.loads(line) for line in Path(env['TOPOLOGY_CALLS']).read_text().splitlines()]
     assert len(calls)==3 and all(not call['secret'] for call in calls)
     assert calls[-1]['argv'][1:]==['--json','--local','--Node','--nodes=compute-a,compute-b']
