@@ -51,8 +51,35 @@ def _operation(parser: argparse.ArgumentParser, *, source: str, scopes: tuple[st
         "notes": list(notes), "readback": list(readback)})
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _ArgumentParser(argparse.ArgumentParser):
+    def _argument_error(self, message: str) -> None:
+        raise ConfigError(message,
+                          recovery_command=(*self.prog.split()[1:], "--help"))
+
+    def _get_values(self, action: argparse.Action, arg_strings: list[str]):
+        try:
+            return super()._get_values(action, arg_strings)
+        except argparse.ArgumentError:
+            if isinstance(action, argparse._SubParsersAction):
+                self.error("")
+            name = argparse._get_action_name(action)
+            expected = "an integer" if action.type is int else "a number" if action.type is float else "a value"
+            if action.choices is not None:
+                expected = "one of: " + ", ".join(map(str, action.choices))
+            self._argument_error(f"{name} expects {expected}.")
+
+    def error(self, message: str) -> None:
+        # Values in argparse diagnostics may be credentials; only registered names are safe.
+        required = {argparse._get_action_name(action) for action in self._actions if action.required}
+        prefix = "the following arguments are required: "
+        names = message.removeprefix(prefix).split(", ")
+        if message.startswith(prefix) and all(name in required for name in names):
+            self._argument_error("Missing required arguments: " + ", ".join(names) + ".")
+        self._argument_error("Invalid command arguments.")
+
+
+def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser = parser_class(
         prog="sai",
         description="SAI command-line interface for people and agents",
         epilog="With no command, show the SAI account summary (JSON when redirected). Use sai describe for machine-readable operations.",
@@ -752,6 +779,15 @@ def _emit_error(error: SaiCliError, *, output_format: str, stderr: TextIO) -> No
     stderr.write(terminal_log(f"ERROR [{error.code}]: {error.message}{suffix}") + "\n")
 
 
+def _argument_error_format(arguments: Sequence[str]) -> str:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--format", choices=("json", "table", "tui", "markdown"), default="json")
+    try:
+        return parser.parse_known_args(arguments)[0].format
+    except argparse.ArgumentError:
+        return "json"
+
+
 def _load_ui_console() -> type:
     try:
         from rich.console import Console
@@ -771,8 +807,22 @@ def main(
 ) -> int:
     output = sys.stdout if stdout is None else stdout
     errors = sys.stderr if stderr is None else stderr
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    parser = build_parser(parser_class=_ArgumentParser)
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    namespace = argparse.Namespace()
+    try:
+        args = parser.parse_args(arguments, namespace=namespace)
+    except ConfigError as exc:
+        if exc.recovery_command == ("--help",) and getattr(namespace, "command", None):
+            path = [namespace.command]
+            subcommand = getattr(namespace, namespace.command + "_command", None)
+            if subcommand:
+                path.append(subcommand)
+            exc.recovery_command = (*path, "--help")
+        from .render import prepare_error_recovery
+        prepare_error_recovery(exc, None)
+        _emit_error(exc, output_format=_argument_error_format(arguments), stderr=errors)
+        return exc.exit_code
     if args.command is None:
         args.command = "status"
         args.format = "table" if output.isatty() else "json"

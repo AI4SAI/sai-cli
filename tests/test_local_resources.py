@@ -76,8 +76,10 @@ def test_exact_node_uses_published_hardware_without_a_job(native_client, tmp_pat
     record['schema_version'] = 'node.interconnect/v2'
     record.pop('expires_at')
     records = tmp_path / 'records'
-    records.mkdir()
-    (records / 'node-a.json').write_text(json.dumps(record))
+    records.mkdir(mode=0o755)
+    published = records / 'node-a.json'
+    published.write_text(json.dumps(record))
+    published.chmod(0o644)
     monkeypatch.setattr(sai_native_topology, 'join_interconnect', partial(
         sai_native_topology.join_interconnect, root=records, trusted_uid=os.geteuid()))
     data['sinfo'] = [data['sinfo'][0]]
