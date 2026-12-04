@@ -120,8 +120,8 @@ confirmed request retains its exact invitee, terms and key.
 
 The paired Portal adapters, shared CLI and optional Identity scope are deployed.
 Actual new sender consent, invitation creation and resulting site access remain
-separate acceptance work. The sender commands are outside the frozen a3 public
-candidate.
+separate acceptance work. The sender commands are included in the updated a3
+candidate source.
 
 ### Recipient collaboration invitations
 

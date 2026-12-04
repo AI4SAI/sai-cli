@@ -19,8 +19,8 @@ not imply production activation or completion of a paired rollout.
   client and optional Identity scope. Preview, one confirmed send and original
   request/invitation readback reuse the existing collaboration owner.
 - [ ] Verify a genuinely requested sender task with normal user consent and
-  actual invitation/site results. The sender commands remain outside the frozen
-  a3 public candidate.
+  actual invitation/site results. The updated a3 candidate source includes the
+  sender commands.
 
 - [x] Carry optional SAI account restrictions through the shared standard
   association Comment reader into local jobs, gateway DTOs and terminal detail,
@@ -170,8 +170,10 @@ historical entries are not an automatic new-feature queue.
   installed-client interaction reviews and local HTTP recovery passed, including
   account-name selection and upgrade with existing configuration and credentials.
 - [ ] Publish the reviewed `0.2.0a3` artifacts after explicit maintainer
-  approval. Public a1/a2 and the frozen a3 candidate stay intact; later shared
-  client changes do not replace that candidate.
+  approval. The updated candidate includes the subsequent invitation sender,
+  directory discovery, reviewable topology and query/recovery improvements.
+  Its exact source and artifacts need their own release qualification; earlier
+  candidate evidence is reused only for unchanged behavior. Keep public a1/a2.
 - [x] Activate PR #14 through shared source `4a3d794aee12`: ordinary-user
   candidate/selected native views, existing authorization/account/job/cost reads
   and actual PTY restoration passed; dependencies/configuration were preserved,
