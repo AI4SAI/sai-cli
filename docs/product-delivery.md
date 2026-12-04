@@ -1,7 +1,8 @@
 # Human and Agent product delivery
 
 Status: established product scope and current delivery map, reviewed 2026-10-14.
-Portable candidate and paired delivery status updated 2026-11-18.
+Portable candidate scope updated 2026-12-04; paired delivery retains the dates
+and evidence recorded below.
 Publishing still requires the maintainer release process. [PRODUCT](../PRODUCT.md) remains the product definition; `sai describe`
 remains the executable operation catalogue.
 
@@ -50,7 +51,7 @@ for an already completed action.
 | Understand account limits associated with a waiting reason | Standard Slurm association metadata, original policy projector and shared job reader | Account/member source records in the published scope completed without numeric changes; current observation has no v1 input; ordinary-owner local attribution and authenticated remote reads verified | Deploy the merged removal of v1 readers and obtain an applicable remote annotation sample; preserve completed migration evidence |
 | Change the default computing identity | Existing Portal preference writer and site projection receipts | Actual ordinary-user change, restoration, replay and independent-session cleanup verified on an isolated Linux container | Preserve accepted/applied distinction; broaden supported-device evidence without repeating a no-op mutation |
 | Receive and accept a collaboration invitation | Portal invitation lifecycle, original acceptance writer and access-task readback | Paired v2 permissions, preview/`--apply` and verification recovery are deployed; positive recovery passed installed-client local HTTP | Verify a genuinely requested recipient task, including user consent and applied access |
-| Invite and manage collaborators | Portal collaboration resource resolver, invitation/change services and site-state readback | Existing-account computing-project invitation adapter, shared client and optional Identity scope deployed, separate from frozen a3 | Verify a genuinely requested sender task and site results; broader member changes remain planned |
+| Invite and manage collaborators | Portal collaboration resource resolver, invitation/change services and site-state readback | Existing-account computing-project invitation adapter, shared client and optional Identity scope deployed; included in the updated a3 candidate source | Verify a genuinely requested sender task and site results; broader member changes remain planned |
 | Enable computation for an existing project member | Original collaboration guard, expected values, idempotency and site assignment receipts | Paired scopes/API/shared client deployed; installed-client local workflow and existing-grant production checks passed | Qualify genuine requested management through ordinary user consent and actual site application |
 | Manage the default account from a Pilot conversation | Original Portal preference writer and explicit login-bound delegation, consumed by Pilot's registered tool | Paired sources merged; local registered-tool, permission continuation and original-request recovery passed | Complete the compatible formal release and normal-user conversation through the original Pilot owner |
 | Manage a project's budget | Portal project-budget service, role checks and budget events | No CLI management adapter; cost/overview reads are not this action | Design authorized request, concurrency/replay and exact readback against the existing writer before exposing a write command |
@@ -176,7 +177,7 @@ The first-party client, user-operation contracts, generic examples/tests and
 versioned official Agent guidance use Apache-2.0. The shared native projection
 is included; other Portal/Identity/Pilot server code is not licensed by this
 repository. [Third-party provenance](../THIRD_PARTY.md) records optional UI
-licenses and the separately licensed Slurm patch.
+licenses, the separate native queue reader and historical scheduler prototypes.
 
 Versioned GitHub releases provide a wheel, source distribution and SHA-256
 checksums from one reviewed source commit. The initial public version is
@@ -263,10 +264,20 @@ the portable package up to the existing paired management contracts:
   current credential-continuity and recovery behavior.
 - Existing local/native queries, topology reads and applied account-limit
   context, shared with the deployed client.
+- Project invitation sending and authorized directory discovery through their
+  existing contracts and separate scopes. Directory discovery needs the paired
+  service and its directory-metadata scope enabled for this client.
+- Reviewable hardware records, large native queue reads, contextual project
+  navigation, structured argument errors and original-request recovery after
+  an interrupted management write.
 
-The frozen a3 artifacts are qualified and await explicit maintainer approval
-for publication. The [versioned release page](https://github.com/AI4SAI/sai-cli/releases)
-records published versions; a1/a2 tags and assets are preserved.
+The updated candidate is prepared from current main. It replaces the earlier
+candidate as the proposed publication input and requires qualification of its
+own frozen source and artifacts. Earlier installation and authorization evidence
+applies only to unchanged behavior. Publication still needs explicit maintainer
+approval for the reviewed artifacts. The
+[versioned release page](https://github.com/AI4SAI/sai-cli/releases) records
+published versions; a1/a2 tags and assets are preserved.
 Independent user-device first use and genuinely requested invitation
 or member changes remain separate acceptance work.
 
@@ -321,10 +332,10 @@ rollback inputs; remote staging and all operator sessions were cleaned up.
    the original domain and normal user consent. Keep remaining member,
    budget/storage and compute gaps visible; do not manufacture invitations or
    grants for acceptance.
-3. Publish the qualified a3 portable candidate after explicit maintainer
-   approval through the existing release process. Preserve a1/a2 artifacts
-   and prior successful management evidence. This client delivery does not wait
-   for 3D or a Pilot migration.
+3. Freeze and qualify the updated a3 portable artifacts, then obtain explicit
+   maintainer approval through the existing release process. Preserve a1/a2
+   artifacts and prior successful management evidence. This client delivery
+   does not wait for 3D or a Pilot migration.
 
 Digital-twin presentation retains its separate [design](digital-twin-design.md):
 authorized asset facts, parameterized models and clear measured/schematic status.

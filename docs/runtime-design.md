@@ -123,7 +123,7 @@ are global and use project management authority. The requested site supplies
 the invitation context; the member relationship retains the original global
 project scope. The paired adapter, shared client and optional Identity scope are
 deployed. Actual new sender consent and invitation/site results remain unverified.
-These sender commands are outside the frozen a3 public candidate.
+These sender commands are included in the updated a3 candidate source.
 
 `invitations list/show/accept` are global recipient operations: the returned
 invitation carries its target site and current terms. They reject explicit
