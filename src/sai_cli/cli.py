@@ -51,10 +51,25 @@ def _operation(parser: argparse.ArgumentParser, *, source: str, scopes: tuple[st
         "notes": list(notes), "readback": list(readback)})
 
 
+class _CommandArgumentsError(ConfigError):
+    def __init__(self, message: str, *, command: tuple[str, ...], output_format: str) -> None:
+        super().__init__(message, recovery_command=(*command, "--help"))
+        self.output_format = output_format
+
+
 class _ArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args: Sequence[str] | None = None,
+                         namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
+        self._error_namespace = argparse.Namespace() if namespace is None else namespace
+        self._argument_diagnostic = None
+        result = super().parse_known_args(args, self._error_namespace)
+        if self._argument_diagnostic is not None:
+            self._argument_error(self._argument_diagnostic)
+        return result
+
     def _argument_error(self, message: str) -> None:
-        raise ConfigError(message,
-                          recovery_command=(*self.prog.split()[1:], "--help"))
+        raise _CommandArgumentsError(message, command=tuple(self.prog.split()[1:]),
+            output_format=getattr(self._error_namespace, "format", None) or self.get_default("format") or "json")
 
     def _get_values(self, action: argparse.Action, arg_strings: list[str]):
         try:
@@ -66,7 +81,11 @@ class _ArgumentParser(argparse.ArgumentParser):
             expected = "an integer" if action.type is int else "a number" if action.type is float else "a value"
             if action.choices is not None:
                 expected = "one of: " + ", ".join(map(str, action.choices))
-            self._argument_error(f"{name} expects {expected}.")
+            # Finish syntax parsing to obtain the leaf's actual output format,
+            # then report the failure before any command can execute.
+            self._argument_diagnostic = f"{name} expects {expected}."
+            default = self.get_default(action.dest)
+            return None if default == argparse.SUPPRESS else default
 
     def error(self, message: str) -> None:
         # Values in argparse diagnostics may be credentials; only registered names are safe.
@@ -779,15 +798,6 @@ def _emit_error(error: SaiCliError, *, output_format: str, stderr: TextIO) -> No
     stderr.write(terminal_log(f"ERROR [{error.code}]: {error.message}{suffix}") + "\n")
 
 
-def _argument_error_format(arguments: Sequence[str]) -> str:
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    parser.add_argument("--format", choices=("json", "table", "tui", "markdown"), default="json")
-    try:
-        return parser.parse_known_args(arguments)[0].format
-    except argparse.ArgumentError:
-        return "json"
-
-
 def _load_ui_console() -> type:
     try:
         from rich.console import Console
@@ -812,7 +822,7 @@ def main(
     namespace = argparse.Namespace()
     try:
         args = parser.parse_args(arguments, namespace=namespace)
-    except ConfigError as exc:
+    except _CommandArgumentsError as exc:
         if exc.recovery_command == ("--help",) and getattr(namespace, "command", None):
             path = [namespace.command]
             subcommand = getattr(namespace, namespace.command + "_command", None)
@@ -821,7 +831,7 @@ def main(
             exc.recovery_command = (*path, "--help")
         from .render import prepare_error_recovery
         prepare_error_recovery(exc, None)
-        _emit_error(exc, output_format=_argument_error_format(arguments), stderr=errors)
+        _emit_error(exc, output_format=exc.output_format, stderr=errors)
         return exc.exit_code
     if args.command is None:
         args.command = "status"

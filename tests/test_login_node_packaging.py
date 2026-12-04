@@ -109,10 +109,12 @@ def test_login_node_package_is_role_scoped_and_provenance_bound(
         ("stat_gpu", ["resources", "local", "--kind", "gpu", "--details", "--format", "table"]),
         ("stat_cpu", ["resources", "local", "--kind", "cpu", "--details", "--format", "table"]),
     ):
-        script = wrapper.with_name(name).read_text().replace(
+        entrypoint = wrapper.with_name(name)
+        script = entrypoint.read_text().replace(
             f'/opt/sai/cli/releases/{manifest["version"]}/bin/sai', str(probe))
         assert str(probe) in script
-        completed = subprocess.run(["sh", "-c", script, name, "space;$(literal)"],
+        entrypoint.write_text(script)
+        completed = subprocess.run([str(entrypoint), "space;$(literal)"],
                                    check=True, text=True, capture_output=True)
         assert json.loads(completed.stdout) == [*arguments, "space;$(literal)"]
     for path in shared.rglob("*"):
@@ -185,6 +187,9 @@ def test_login_node_connection_example_loads_with_capability_required(tmp_path: 
     assert settings.site_id == "site-a" and settings.cluster_id == "cluster-a"
     assert settings.require_site_capability and settings.identity_issuer
     assert settings.oidc_client_id == "sai-cli"
+    assert set(settings.oidc_scope.split()) == {
+        "openid", "offline_access", "sai.compute.read", "sai.billing.read", "sai.storage.read",
+    }
 
 
 @pytest.mark.parametrize('project,expected', [

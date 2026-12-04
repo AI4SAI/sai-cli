@@ -129,6 +129,7 @@ def test_interrupted_compute_enable_reads_the_original_acceptance_and_tasks(tmp_
                    "--apply", "--request-id", key, "--base-url", origin]
         error = interrupt_cli(command, cli_env, tmp_path, recorded, release)
         recovery = ["sai", "projects", "request", key, "--base-url", origin]
+        assert "result is unknown" in error["message"]
         assert error["recovery"]["argv"] == recovery
         recovered = _run(recovery, cli_env, cwd=tmp_path)
         assert json.loads(recovered.stdout) == accepted

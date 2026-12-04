@@ -522,6 +522,8 @@ class PortalClient:
             elif isinstance(exc, (NetworkError, UnavailableError, ContractError, OperationInterrupted)) or (
                 isinstance(exc, ConfigError) and exc.code == "idempotency_conflict"
             ):
+                if isinstance(exc, OperationInterrupted):
+                    exc.message = "Computing-permission result is unknown; read the original request before retrying."
                 exc.recovery_command = ("projects", "request", key)
             raise
 
