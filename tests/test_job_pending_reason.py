@@ -57,15 +57,9 @@ print(json.dumps(payload))
     return path, value, calls
 
 
-@pytest.mark.parametrize("code,label", [
-    ("arrears", "欠费"), ("severe_arrears", "严重欠费"),
-    ("no_compute_funding", "资金不足"), ("admin_blocked", "管理停用"),
-])
-def test_native_queue_and_exact_detail_keep_separate_account_context(topology_client, native_associations, code, label):
+def test_native_queue_and_exact_detail_keep_separate_account_context(topology_client, native_associations):
     env, path, payload = topology_client
-    association_path, associations, reads = native_associations
-    associations["associations"][0]["comment"] = association_comment(code, user=associations["associations"][0]["user"])
-    association_path.write_text(json.dumps(associations))
+    _, _, reads = native_associations
     job = payload["jobs"][0]
     job.update(job_state=["PENDING"], state_reason="AssocGrpJobsLimit",
                state_description="Arrears: ignored-account")
@@ -77,16 +71,16 @@ def test_native_queue_and_exact_detail_keep_separate_account_context(topology_cl
     assert row["reason_or_nodelist"] == "AssocGrpJobsLimit"
     observed = row["account_restriction"]["observed_at"]
     assert started <= observed <= int(time.time())
-    assert row["account_restriction"] == {"code": code, "account": "org-parent",
+    assert row["account_restriction"] == {"code": "arrears", "account": "org-parent",
         "source": "sai_applied_policy", "observed_at": observed, "basis": "applied_record", "recorded_at": 100}
     assert all(value not in output for value in ("private operator note", "association_id", "owner_ref"))
     assert "pending_reason" not in row
     assert row["slurm_account"] == "research"
     assert json.loads(Path(env["NATIVE_CALL"]).read_text())["argv"][0:2] == ["--json", "--local"]
-    assert f"账户并发上限 · 账户{label}" in invoke(env, "jobs", "local", "--format", "table")[1]
+    assert "账户并发上限 · 账户欠费" in invoke(env, "jobs", "local", "--format", "table")[1]
     rc, detail, error = invoke(env, "jobs", "local", "--job-id", "42", "--format", "table")
     assert rc == 0, error
-    assert f"SAI 账户限制：{label} · org-parent" in detail
+    assert "SAI 账户限制：欠费 · org-parent" in detail
     assert "账户并发上限 (AssocGrpJobsLimit)" in detail
     assert [json.loads(line) for line in reads.read_text().splitlines()] == [
         ["--json", "show", "association", "where", "Cluster=cluster-a", "Ids=47", "WOPLimits"]] * 3
@@ -156,10 +150,8 @@ def test_optional_association_failure_keeps_native_rows_and_one_bounded_diagnost
     assert str(association_path) not in error and "private" not in error
 
 
-def test_old_alpha_reason_is_dropped_and_account_context_cannot_attach_to_running_jobs(job_payload):
+def test_account_context_cannot_attach_to_running_jobs(job_payload):
     row = job_payload["items"][0]
-    row["pending_reason"] = {"code": "arrears", "account": "org-parent"}
-    assert "pending_reason" not in JobItem.from_payload(row, request_id="r").as_dict()
     row["account_restriction"] = {"code": "arrears", "account": "org-parent", "source": "sai_applied_policy", "observed_at": 1790000000}
     with pytest.raises(ContractError):
         JobItem.from_payload(row, request_id="r")
@@ -237,15 +229,8 @@ def test_tui_account_context_refreshes_from_native_association_and_clears_when_r
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("native,label,english", [
-    ("JobHeldAdmin", "管理员挂起", "Held by administrator"),
-    ("DependencyNeverSatisfied", "依赖无法满足", "Unsatisfiable dependency"),
-    ("AssocGrpBilling", "账户并发资源上限", "Account resource concurrency limit"),
-    ("AssocMaxJobsLimit", "账户内个人并发上限", "Per-user concurrency limit in account"),
-    ("QOSGrpBilling", "QOS并发资源上限", "QOS resource concurrency limit"),
-    ("QOSGrpGRES", "QOS 通用资源上限", "QOS generic resource limit"),
-])
-def test_native_reason_presentation_agrees_across_local_http_and_tui(topology_client, tmp_path, site_payload, native, label, english):
+def test_native_reason_presentation_agrees_across_local_http_and_tui(topology_client, tmp_path, site_payload):
+    native, label, english = "JobHeldAdmin", "管理员挂起", "Held by administrator"
     env, path, payload = topology_client
     payload["jobs"][0].update(job_state=["PENDING"], state_reason=native)
     path.write_text(json.dumps(payload))

@@ -5,7 +5,6 @@ import html
 import json
 from pathlib import Path
 
-import pytest
 from textual.widgets import DataTable, Select, Static
 
 from sai_cli.cli import build_parser
@@ -176,8 +175,7 @@ def test_real_timer_pause_resume_and_failure_retry(job_client, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('width',[40,100])
-def test_node_expansion_updates_from_same_observation_without_extra_queries(resource_client, width):
+def test_node_expansion_updates_from_same_observation_without_extra_queries(resource_client):
     env, path, payload = resource_client
     payload['sinfo'][0]['gres']['used'] = 'gpu:example:2(IDX:1,3)'
     path.write_text(json.dumps(payload))
@@ -185,7 +183,7 @@ def test_node_expansion_updates_from_same_observation_without_extra_queries(reso
         return len(Path(env['NATIVE_CALL']).read_text().splitlines())
     async def run():
         app = QueryApp(Queries(build_parser().parse_args(['tui']),env))
-        async with app.run_test(size=(width,30)) as pilot:
+        async with app.run_test(size=(40,30)) as pilot:
             await loaded(app,pilot)
             assert '全部分区' in str(app.query_one(Select).query_one('#label',Static).render())
             await pilot.press('enter')
@@ -200,6 +198,7 @@ def test_node_expansion_updates_from_same_observation_without_extra_queries(reso
             assert app.query_one('#detail').display
             assert app.snapshot.values['nodes'][0]['gpu']['allocated_indices'] == [0,2]
             await pilot.press('escape','3'); await loaded(app,pilot)
+            await pilot.resize_terminal(100,30)
             await pilot.click('#resource-table',offset=(2,2))
             assert app.view == 'cpu' and app._detail_node == 'node-c'
             assert count() == 3 and app.query_one('#detail').display

@@ -46,8 +46,7 @@ def test_storage_summary_rejects_unsafe_or_ambiguous_facts(field, value):
         StorageQuotaSummary.from_payload(value_payload, workspace_key="personal:user-1", site_id="site-a", request_id="r")
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 def test_storage_summary_cli_reads_narrow_contract_and_sends_no_site_capability(tmp_path, prefix, output_format):
     body = payload()
     with _server(body) as (origin, server):

@@ -94,8 +94,7 @@ def test_run_placement_requires_wrapper_fields_and_preserves_same_instant_fracti
     assert parse(data).values['execution']['submit_time']==data['execution']['submit_time']
 
 
-@pytest.mark.parametrize('prefix',[True,False])
-@pytest.mark.parametrize('format',['json','table'])
+@pytest.mark.parametrize('format,prefix', [('json', True), ('table', False)])
 def test_runs_placement_uses_exact_run_and_scope_over_http(tmp_path,prefix,format):
     body=current_sample()
     with _server(body) as (origin,server):

@@ -12,8 +12,7 @@ from test_overview import sample
 from test_site_transport import http_endpoint
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("language,label", [("zh-CN", "组织共享"), ("en-US", "Shared")])
+@pytest.mark.parametrize("language,label,prefix", [("zh-CN", "组织共享", True), ("en-US", "Shared", False)])
 def test_formatted_status_reads_one_summary_and_returns_without_input(tmp_path, monkeypatch, prefix, language, label):
     pytest.importorskip("rich")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
@@ -49,11 +48,10 @@ def test_removed_workbench_selectors_are_rejected(arguments):
     assert rejected.value.code == 2
 
 
-@pytest.mark.parametrize("command", [["status", "--format", "tui"], []])
-def test_summary_without_credentials_does_not_start_device_authorization(tmp_path, command):
+def test_bare_summary_without_credentials_does_not_start_device_authorization(tmp_path):
     with http_endpoint(lambda *_: pytest.fail("summary must not start login")) as (origin, calls):
         out, err = StringIO(), StringIO()
-        rc = main([*command, "--site", "site-a", "--base-url", origin],
+        rc = main(["--site", "site-a", "--base-url", origin],
                   environ={"XDG_CONFIG_HOME": str(tmp_path), "SAI_CREDENTIAL_CACHE": str(tmp_path / "empty")},
                   stdout=out, stderr=err)
     assert rc == 3 and out.getvalue() == ""

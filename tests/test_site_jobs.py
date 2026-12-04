@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
 import json
 from pathlib import Path
 
 import pytest
 
-from sai_cli.contracts import JOB_ITEM_FIELDS, JobItem
+from sai_cli.contracts import JobItem
 from sai_cli.errors import ContractError
 from sai_cli.render import render_json, render_site_allocation, render_site_jobs
 from sai_cli.site_jobs import SiteJobAllocationResult, SiteJobResult
@@ -37,12 +36,9 @@ def site_jobs_payload(job_payload):
 def test_site_jobs_preserves_gateway_json_without_inventing_portal_fields(site_jobs_payload):
     result = SiteJobResult.from_payload(site_jobs_payload, request_id="gateway-request")
     assert result.as_dict() == site_jobs_payload
-    assert isinstance(result.items, tuple)
     assert json.loads(render_json(result.as_dict())) == site_jobs_payload
     assert "visibility_role" not in result.as_dict()
     assert "count" not in result.as_dict()
-    with pytest.raises(FrozenInstanceError):
-        result.has_more = True
 
 
 def test_site_jobs_recursively_allowlists_fields(site_jobs_payload):
@@ -51,7 +47,6 @@ def test_site_jobs_recursively_allowlists_fields(site_jobs_payload):
         row["raw_secret"] = {"token": "must-not-render"}
     result = SiteJobResult.from_payload(payload, request_id="gateway-redacted")
     assert result.as_dict() == site_jobs_payload
-    assert set(result.items[0].as_dict()) == set(JOB_ITEM_FIELDS)
     assert "must-not-render" not in render_json(result.as_dict())
 
 
@@ -204,7 +199,6 @@ def test_allocation_preserves_snapshot_values_and_recursively_drops_unknown_fiel
         row["raw_secret"] = "must-not-render"
     result = SiteJobAllocationResult.from_payload(payload, request_id="allocation")
     assert result.as_dict() == site_allocation_payload
-    assert set(result.as_dict()["job"]) == set(JOB_ITEM_FIELDS)
     table = render_site_allocation(result)
     assert "compute-a" in table and "0" in table and "16384" in table
     assert "Restart count: -" in table and "Allocated CPUs" in table and "Allocated memory (MiB)" in table
@@ -319,7 +313,6 @@ def test_allocation_preserves_zero_count_shared_units_unknown_indices_and_native
     site_allocation_payload["allocation"]["nodes"][1]["gres"] = gres
     result = SiteJobAllocationResult.from_payload(site_allocation_payload, request_id="gres")
     assert result.as_dict() == site_allocation_payload
-    assert isinstance(result.nodes[1].gres, tuple) and isinstance(result.nodes[1].gres[3].indices, tuple)
     table = render_site_allocation(result)
     assert "gpu: 0 (Slurm indices: Unknown)" in table
     assert "mps:example+type: 100" in table

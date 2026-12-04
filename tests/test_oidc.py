@@ -42,49 +42,6 @@ def _client(transport: _Transport) -> OidcClient:
     )
 
 
-def test_device_flow_uses_discovery_and_form_contract() -> None:
-    transport = _Transport(
-        [
-            JsonResponse(_metadata(), "discovery", 200),
-            JsonResponse(
-                {
-                    "device_code": "opaque-device-code",
-                    "user_code": "ABCD-EFGH",
-                    "verification_uri": "https://identity.example.org/activate",
-                    "expires_in": 300,
-                    "interval": 5,
-                },
-                "device",
-                200,
-            ),
-            JsonResponse(
-                {
-                    "token_type": "Bearer",
-                    "access_token": "opaque-access",
-                    "expires_in": 900,
-                    "refresh_token": "opaque-refresh",
-                    "refresh_expires_in": 5 * 365 * 24 * 60 * 60,
-                },
-                "token",
-                200,
-            ),
-        ]
-    )
-    client = _client(transport)
-    auth = client.start_device_authorization(now=1_700_000_000)
-    assert auth.user_code == "ABCD-EFGH"
-    assert auth.expires_at == 1_700_000_300
-    result = client.poll_device_token(device_code=auth.device_code, now=1_700_000_000)
-    assert result is not None
-    assert result.access_token == "opaque-access"
-    assert transport.calls[1][2]["form_body"] == {
-        "client_id": "sai-cli",
-        "scope": "openid offline_access sai.compute.read",
-        "resource": "https://portal.example.org",
-    }
-    assert transport.calls[2][2]["form_body"]["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
-
-
 def test_pending_device_poll_is_not_a_terminal_auth_error() -> None:
     pending = ConfigError("pending", code="authorization_pending")
     transport = _Transport([JsonResponse(_metadata(), "discovery", 200), pending])

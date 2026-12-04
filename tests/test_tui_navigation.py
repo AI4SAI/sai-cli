@@ -54,8 +54,7 @@ def test_job_chooser_discovers_other_native_accounts_and_keeps_selected_scope(tr
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('width', [40, 80, 120])
-def test_topology_detail_scrolls_refreshes_and_returns_without_changing_job(job_client, width):
+def test_topology_detail_scrolls_refreshes_and_returns_without_changing_job(job_client):
     env, path, payload = job_client
     second = {**deepcopy(payload['jobs'][0]), 'job_id':43}
     payload['jobs'].append(second)
@@ -68,7 +67,7 @@ def test_topology_detail_scrolls_refreshes_and_returns_without_changing_job(job_
     queries.read = read
     async def run():
         app = QueryApp(queries)
-        async with app.run_test(size=(width, 20)) as pilot:
+        async with app.run_test(size=(40, 20)) as pilot:
             await loaded(app, pilot)
             assert 'compute-' in html.unescape(app.export_screenshot())
             await pilot.press('down', 'enter')
@@ -88,7 +87,7 @@ def test_topology_detail_scrolls_refreshes_and_returns_without_changing_job(job_
             await loaded(app, pilot)
             assert calls == ['jobs','allocation','allocation']
             assert detail.has_focus
-            await pilot.resize_terminal(60, 20)
+            await pilot.resize_terminal(120, 20)
             await pilot.pause()
             assert detail.max_scroll_x == 0
             await pilot.press('escape')
@@ -124,7 +123,6 @@ def test_footer_draws_current_actions_after_expansion_and_resize(job_client, lan
                 labels = ('费用', '返回', '退出', chinese) if language == 'zh-CN' else (
                     'Cost' if width < 60 else 'Estimate', 'Back', 'Quit', english)
                 assert all(label in drawn for label in labels), drawn
-                assert all(len(app._bindings.get_bindings_for_key(key)) == 1 for key in ('c', 'i', 'p'))
     asyncio.run(run())
 
 

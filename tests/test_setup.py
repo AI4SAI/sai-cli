@@ -50,9 +50,15 @@ def test_first_use_configuration_then_real_device_flow_without_secret_copy(tmp_p
             assert all(request['path']=='/.well-known/openid-configuration' for request in auth.requests)
             code,text,error=invoke(tmp_path,'auth','login','--no-wait')
             assert code==0,error
-            assert set(auth.requested_scope.split())=={'openid','offline_access','sai.compute.read'}
+            device = next(call for call in auth.requests if call['path'] == '/oauth/device')
+            assert set(device['body']) == {'client_id', 'resource', 'scope'}
+            assert device['body']['client_id'] == 'sai-cli' and device['body']['resource'] == 'sai-portal'
+            assert set(device['body']['scope'].split()) == {'openid', 'offline_access', 'sai.compute.read'}
             code,text,error=invoke(tmp_path,'auth','login','--resume')
             assert code==0 and json.loads(text)['authenticated'],error
+            token = next(call for call in auth.requests if call['path'] == '/oauth/token')
+            assert token['body'] == {'client_id':'sai-cli', 'device_code':'device-code-opaque', 'resource':'sai-portal',
+                                    'grant_type':'urn:ietf:params:oauth:grant-type:device_code'}
             assert 'opaque-refresh-token' not in path.read_text()
             assert len(calls)==2
 

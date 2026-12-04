@@ -86,8 +86,7 @@ def test_catalog_requires_explicit_null_fields_and_bounds_lists(catalog_payload)
         parse(catalog_payload)
 
 
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("site_before", [False, True])
+@pytest.mark.parametrize("managed,site_before", [(False, True), (True, False)])
 def test_catalog_http_uses_site_route_without_job_or_capability_request(
     tmp_path, catalog_payload, managed, site_before,
 ):
@@ -154,7 +153,7 @@ def test_catalog_http_refresh_is_bounded(catalog_payload, source, statuses, erro
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     provider = Mock()
     old = TokenLease(token="old-token", expires_at=None, source=source)

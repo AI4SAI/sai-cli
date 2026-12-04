@@ -148,8 +148,7 @@ def test_readable_final_cost_keeps_tiny_signed_adjustment_and_exact_json():
     assert result.as_dict() == data
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 def test_cost_command_uses_exact_http_path_and_explicit_scope(tmp_path, prefix, output_format):
     body = sample()
     body["amounts"].update(cash_amount="7.20000000", price_adjustment_amount="-1.20000000")

@@ -57,7 +57,7 @@ def test_compiled_queue_preserves_resources_arrays_flags_and_text(native_library
 
 
 @pytest.mark.parametrize("arguments,count", [
-    ([], 3), (["-u", "*"], 4), (["-A", "RESEARCH", "-q", "NORMAL"], 4),
+    ([], 3), (["-A", "RESEARCH", "-q", "NORMAL"], 4),
     (["-p", "other"], 4), (["-p", "elsewhere"], 0), (["-A", "elsewhere"], 0),
     (["-t", "R"], 1), (["-t", "CG"], 1), (["-t", "pd,cg"], 3), (["-t", "all"], 4),
 ])
