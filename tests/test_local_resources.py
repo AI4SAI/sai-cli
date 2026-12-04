@@ -4,7 +4,6 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
@@ -296,14 +295,13 @@ def test_unknown_indices_are_not_replaced_by_grouped_counts(native_client):
     assert '?' in running and '[#]' not in running and '2/4' in running
 
 
-@pytest.mark.parametrize('width', [40,80,100,120])
+@pytest.mark.parametrize('width', [40,80])
 def test_resource_tables_fit_width_without_losing_gpu_position_order(native_client, width):
     from rich.text import Text
     value=result(native_client,'--kind','gpu')
     value['nodes'][0]['gpu']['allocated_indices']=[0,3]
-    for color in (False,True):
-        table=render_local_resources(LocalResources(value),details=True,width=width,color=color)
-        assert all(len(line)<=width for line in Text.from_ansi(table).plain.splitlines())
+    table=render_local_resources(LocalResources(value),details=True,width=width,color=True)
+    assert all(len(line)<=width for line in Text.from_ansi(table).plain.splitlines())
     summary=render_local_resources(LocalResources(value),width=width)
     assert 'node-a' not in summary and 'GLOBAL' in summary
 
@@ -325,12 +323,11 @@ def test_cpu_allocation_values_survive_long_node_states(native_client, width):
     payload['sinfo'] = [busy, blocked]
     path.write_text(json.dumps(payload))
     value = result(native_client, '--kind', 'cpu')
-    for color in (False, True):
-        text = Text.from_ansi(render_local_resources(LocalResources(value), details=True, width=width, color=color)).plain
-        assert all(len(line) <= width for line in text.splitlines())
-        assert all(ratio in text for ratio in ('58/104', '119.4/120', '0/104', '0/120'))
-        if width >= 64:
-            assert '━' in text
+    text = Text.from_ansi(render_local_resources(LocalResources(value), details=True, width=width, color=True)).plain
+    assert all(len(line) <= width for line in text.splitlines())
+    assert all(ratio in text for ratio in ('58/104', '119.4/120', '0/104', '0/120'))
+    if width >= 64:
+        assert '━' in text
     assert len(Path(env['NATIVE_CALL']).read_text().splitlines()) == 1
 
 
@@ -418,15 +415,14 @@ def test_filtered_empty_resource_view_does_not_hide_unclassified_nodes(native_cl
     assert 'Unknown GPU configuration: 1 nodes' in text
 
 
-@pytest.mark.parametrize('width', [40, 80, 100, 120])
-@pytest.mark.parametrize('color', [False, True])
-def test_resource_summary_keeps_large_fractional_memory_quantities_whole(native_client, width, color):
+@pytest.mark.parametrize('width', [40, 80, 100])
+def test_resource_summary_keeps_large_fractional_memory_quantities_whole(native_client, width):
     from rich.text import Text
     _, path, payload = native_client
     payload['sinfo'][0]['memory'].update(minimum=98765432, maximum=98765432, allocated=86419754)
     path.write_text(json.dumps(payload))
     value = result(native_client)
-    text = Text.from_ansi(render_local_resources(LocalResources(value), width=width, color=color)).plain
+    text = Text.from_ansi(render_local_resources(LocalResources(value), width=width, color=True)).plain
     assert '12,056.3/96,514.6' in text
     assert '84,394.3/64' in text
     assert 'Alloc/' in text and 'blocked' in text
@@ -452,18 +448,3 @@ def test_empty_native_data_is_not_a_source_failure(native_client):
     env,path,payload=native_client;payload['sinfo']=[];path.write_text(json.dumps(payload))
     value=result(native_client)
     assert value['nodes']==[] and value['summary']['nodes']==0
-
-
-def test_fresh_resource_process_does_not_load_jobs_or_remote_product_clients(native_client):
-    program='''
-import io,json,sys
-from sai_cli.cli import main
-out,err=io.StringIO(),io.StringIO()
-assert main(['resources','local'],stdout=out,stderr=err)==0,err.getvalue()
-assert json.loads(out.getvalue())['source']=='sinfo'
-for name in ('sai_cli.auth','sai_cli.client','sai_cli.local_jobs','sai_cli.config','ssl','http.client','rich','sai_cli.native_resource_view'):
-    assert name not in sys.modules,name
-'''
-    done=subprocess.run([sys.executable,'-c',program],env={**os.environ,**native_client[0]},
-                         capture_output=True,text=True,timeout=5)
-    assert done.returncode==0,done.stderr

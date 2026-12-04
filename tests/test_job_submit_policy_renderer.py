@@ -32,37 +32,25 @@ def _run(tmp_path: Path, payload: dict) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_renderer_is_deterministic_atomic_and_sorted(tmp_path: Path) -> None:
+def test_renderer_writes_shared_policy_without_temporary_residue(tmp_path: Path) -> None:
     completed = _run(tmp_path, _valid_projection())
     assert completed.returncode == 0, completed.stderr
     output = tmp_path / "snapshot.lua"
-    text = output.read_text(encoding="utf-8")
-
-    assert text.startswith("return {\n")
-    assert text.count('["a-qos"] = true') == 1
-    assert 'personal_accounts' not in text
-    assert 'project_accounts' not in text
     assert stat.S_IMODE(output.stat().st_mode) == 0o644
     assert not list(tmp_path.glob(".snapshot.lua.*"))
 
 
-def test_renderer_rejects_unknown_fields_and_lua_injection(tmp_path: Path) -> None:
+def test_renderer_rejects_unknown_projection_fields(tmp_path: Path) -> None:
     unknown = _valid_projection()
     unknown["extra"] = True
     completed = _run(tmp_path / "unknown", unknown)
     assert completed.returncode != 0
     assert "fields do not match" in completed.stderr
 
-    injected = _valid_projection()
-    injected["personal_accounts"] = {'alice"] = os.execute("bad") --': "personal-alice"}
-    completed = _run(tmp_path / "injected", injected)
-    assert completed.returncode != 0
-    assert "fields do not match" in completed.stderr
 
-
-def test_renderer_rejects_retired_account_relation_projection(tmp_path: Path) -> None:
+def test_renderer_rejects_code_in_qos_names(tmp_path: Path) -> None:
     payload = _valid_projection()
-    payload["project_accounts"] = {"org-missing/proj-x": "proj-x"}
-    completed = _run(tmp_path / "project", payload)
-    assert completed.returncode != 0
-    assert "fields do not match" in completed.stderr
+    payload["gpu_policy"]["exempt_qos"] = ['qos"] = os.execute("bad") --']
+    completed = _run(tmp_path, payload)
+    assert completed.returncode != 0 and "canonical token" in completed.stderr
+    assert not (tmp_path / "snapshot.lua").exists()

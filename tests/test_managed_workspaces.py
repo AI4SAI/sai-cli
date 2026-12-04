@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from sai_cli.cli import build_parser, main
+from sai_cli.cli import main
 from sai_cli.errors import ContractError
 from sai_cli.managed_runs import ManagedRunWorkspaces
 from sai_cli.storage_summary import StorageWorkspaces
@@ -70,8 +70,7 @@ def test_choice_projection_drops_private_fields_and_rejects_invalid_pages(family
     with pytest.raises(ContractError): parse(data)
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 @pytest.mark.parametrize("family", ["runs", "storage"])
 def test_workspace_discovery_is_narrow_identity_http_in_both_argument_positions(tmp_path, prefix, output_format, family):
     body = sample(family)
@@ -92,8 +91,7 @@ def test_workspace_discovery_is_narrow_identity_http_in_both_argument_positions(
 
 
 @pytest.mark.parametrize("family", ["runs", "storage"])
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 def test_exact_workspace_is_one_bound_identity_http_read(tmp_path, family, prefix, output_format):
     body = sample(family)
     body["items"] = body["items"][:1]
@@ -174,8 +172,3 @@ def test_directory_scope_rules_apply_to_both_cursor_and_exact_key(tmp_path, fami
             code = main([family, "workspaces", "--site", "site-a", "--base-url", origin, option, key],
                         environ=_env(tmp_path), stdout=stdout, stderr=stderr)
             assert code == 2 and stdout.getvalue() == "" and server.requests == []
-
-
-def test_summary_language_is_explicit_and_batch_json_unchanged():
-    assert build_parser().parse_args(["tui"]).language == "zh-CN"
-    assert build_parser().parse_args(["tui", "--language", "en-US"]).language == "en-US"

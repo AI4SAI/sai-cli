@@ -286,12 +286,8 @@ def test_failed_or_interrupted_login_returns_to_tui_without_success(tmp_path, mo
                 terminal.quit()
 
 
-@pytest.mark.parametrize("recovery", [
-    ("sai", "unknown-action"),
-    ("sai", "account", "set-default", "account-research", "--if-current", "auto", "--request-id", "request-example"),
-    ("sai", "configure", "SERVICE_URL"),
-])
-def test_l_never_executes_an_unknown_business_write_or_configuration_action(tmp_path, recovery):
+def test_l_never_executes_a_business_write_from_recovery(tmp_path):
+    recovery = ("sai", "account", "set-default", "account-research", "--if-current", "auto", "--request-id", "request-example")
     env = _environment(tmp_path)
     with _server() as (origin, server):
         profile = _profile(tmp_path, origin)

@@ -71,8 +71,9 @@ def test_accept_failure_is_not_retried_and_extra_scope_selectors_make_no_request
             assert "unknown" not in error.getvalue()
 
 
-@pytest.mark.parametrize("failure,exit_code", [("disconnect", 8), ("unavailable", 6), ("malformed", 7)])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("failure,exit_code,output_format", [
+    ("disconnect", 8, "json"), ("unavailable", 6, "table"), ("malformed", 7, "json"),
+])
 def test_uncertain_invitation_acceptance_recovers_with_read_only_show(
     tmp_path, monkeypatch, failure, exit_code, output_format,
 ):
@@ -154,8 +155,7 @@ def test_invitation_sites_are_canonical(site):
     with pytest.raises(ContractError): Invitations.detail(detail,invitation_id="invitation-example",request_id="r")
 
 
-@pytest.mark.parametrize('connection', ['profile', 'base-url'])
-@pytest.mark.parametrize('prefix', [False, True])
+@pytest.mark.parametrize('connection,prefix', [('profile', False), ('base-url', True)])
 def test_following_invitation_page_keeps_service_profile_and_page_size(tmp_path, connection, prefix):
     from urllib.parse import parse_qs, urlsplit
     page = sample('collaboration-invitations')

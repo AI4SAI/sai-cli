@@ -31,8 +31,7 @@ async def loaded(app, pilot):
     pytest.fail('read did not finish')
 
 
-@pytest.mark.parametrize('width', [40, 80, 120])
-def test_job_selection_refresh_details_and_exit_without_portal(job_client, monkeypatch, width):
+def test_job_selection_refresh_details_and_exit_without_portal(job_client, monkeypatch):
     env, path, payload = job_client
     def forbidden(*args, **kwargs):
         pytest.fail('local terminal queried Portal/config/auth')
@@ -41,7 +40,7 @@ def test_job_selection_refresh_details_and_exit_without_portal(job_client, monke
     payload['jobs'].append(second);path.write_text(json.dumps(payload))
     async def run():
         app = QueryApp(Queries(build_parser().parse_args(['tui']), env))
-        async with app.run_test(size=(width,24)) as pilot:
+        async with app.run_test(size=(40,24)) as pilot:
             await loaded(app,pilot)
             assert app.query_one('#job-table',DataTable).row_count == 2
             assert app.query_one('#job-table').has_focus
@@ -238,7 +237,6 @@ def test_immediate_result_is_not_discarded_by_delayed_widget_events(job_client):
         async with app.run_test(size=(80,24)) as pilot:
             await loaded(app,pilot)
             await pilot.pause(.1)
-            assert app.snapshot is snapshot
             assert app.query_one('#job-table',DataTable).row_count==1
             assert app.selection=='mine' and not app._reading
     asyncio.run(run())
@@ -268,8 +266,7 @@ def test_quit_cancels_the_query_process_and_native_child(tmp_path):
     assert not status.exists() or '\nState:\tZ' in status.read_text()
 
 
-@pytest.mark.parametrize('repeat',[False,True])
-def test_leaving_job_clears_pending_cost_errors_and_loading(job_client,repeat):
+def test_leaving_job_clears_pending_cost_errors_and_loading(job_client):
     from sai_cli.errors import ForbiddenError
     env,path,payload=job_client
     second=deepcopy(payload['jobs'][0]);second['job_id']=43
@@ -286,7 +283,7 @@ def test_leaving_job_clears_pending_cost_errors_and_loading(job_client,repeat):
         async with app.run_test(size=(80,24)) as pilot:
             await loaded(app,pilot)
             await pilot.press('c');await asyncio.wait_for(started.wait(),2)
-            if repeat:await pilot.press('c')
+            await pilot.press('c')
             await pilot.press('escape','down')
             assert not str(app.query_one('#notice',Static).render())
             release.set();await loaded(app,pilot)

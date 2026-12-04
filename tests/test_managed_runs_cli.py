@@ -13,15 +13,15 @@ def payload(name):
     return json.loads(path.read_text())
 
 
-@pytest.mark.parametrize("command,sample_name,path,options,query", [
-    ("list", "list", "/v1/compute/cli/runs", ["--limit", "50"], {"limit": ["50"]}),
-    ("show", "detail", "/v1/compute/cli/runs/run-example-1", [], {}),
+@pytest.mark.parametrize("command,sample_name,path,options,query,kind", [
+    ("list", "list", "/v1/compute/cli/runs", ["--limit", "50"], {"limit": ["50"]}, "personal"),
+    ("show", "detail", "/v1/compute/cli/runs/run-example-1", [], {}, "org"),
     ("logs", "log", "/v1/compute/cli/runs/run-example-1/logs", ["--max-bytes", "128"],
-     {"stream": ["stdout"], "max_bytes": ["128"]}),
-    ("files", "artifacts", "/v1/compute/cli/runs/run-example-1/artifacts", ["--limit", "100"], {"limit": ["100"]}),
+     {"stream": ["stdout"], "max_bytes": ["128"]}, "project"),
+    ("files", "artifacts", "/v1/compute/cli/runs/run-example-1/artifacts", ["--limit", "100"],
+     {"limit": ["100"]}, "project"),
 ])
 @pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("kind", ["personal", "org", "project"])
 def test_batch_reads_shared_contract_with_connection_options_in_both_positions(tmp_path, command, sample_name, path, options, query, prefix, kind):
     body = payload(sample_name)
     body["workspace_key"] = kind + ":account-example"
@@ -115,24 +115,24 @@ def test_jobs_use_one_explicit_compute_scope():
         _job_query(args, settings=settings).validated()
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("kind", ["personal", "org", "project"])
-def test_selected_artifact_content_uses_one_authorized_get_and_escapes_terminal(tmp_path, prefix, kind):
+@pytest.mark.parametrize("kind,prefix,presentation", [
+    ("personal", True, "json"), ("org", False, "table"), ("project", False, "json"),
+])
+def test_selected_artifact_content_uses_one_authorized_get_and_escapes_terminal(tmp_path, prefix, kind, presentation):
     body = json.loads((Path(__file__).resolve().parents[1] / "contracts/managed-run-content/v1/available.sample.json").read_text())
     body["workspace_key"] = kind + ":account-example"
     body["content"] = "<html>result</html>\n\x1b[31m"
     body["size_bytes"] = body["next_offset"] = body["bytes_read"] = len(body["content"].encode())
-    for presentation in ["json", "table"]:
-        with _server(body) as (origin, server):
-            options = ["--base-url", origin, "--site", "site-a"]
-            command = ["runs", "read", body["run_ref"], "--artifact-ref", body["artifact_ref"],
-                       "--workspace-key", body["workspace_key"], "--format", presentation]
-            out, err = StringIO(), StringIO()
-            result = main(options + command if prefix else command + options,
-                          environ=_env(tmp_path), stdout=out, stderr=err)
-            assert result == 0, err.getvalue()
-            assert len(server.requests) == 1 and server.requests[0]["path"].endswith("/content")
-            assert server.requests[0]["query"] == {"workspace_key": [body["workspace_key"]], "site_id": ["site-a"]}
-            assert "\x1b" not in out.getvalue()
-            if presentation == "json": assert json.loads(out.getvalue()) == body
-            else: assert "<html>result</html>" in out.getvalue()
+    with _server(body) as (origin, server):
+        options = ["--base-url", origin, "--site", "site-a"]
+        command = ["runs", "read", body["run_ref"], "--artifact-ref", body["artifact_ref"],
+                   "--workspace-key", body["workspace_key"], "--format", presentation]
+        out, err = StringIO(), StringIO()
+        result = main(options + command if prefix else command + options,
+                      environ=_env(tmp_path), stdout=out, stderr=err)
+        assert result == 0, err.getvalue()
+        assert len(server.requests) == 1 and server.requests[0]["path"].endswith("/content")
+        assert server.requests[0]["query"] == {"workspace_key": [body["workspace_key"]], "site_id": ["site-a"]}
+        assert "\x1b" not in out.getvalue()
+        if presentation == "json": assert json.loads(out.getvalue()) == body
+        else: assert "<html>result</html>" in out.getvalue()

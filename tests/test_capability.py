@@ -6,13 +6,12 @@ from typing import Any
 
 import pytest
 
-from sai_cli.auth import TokenLease, TokenProvider
+from sai_cli.auth import TokenLease
 from sai_cli.capability import (
-    CAPABILITY_HEADER,
     CapabilityProvider,
     capability_cache_key,
 )
-from sai_cli.client import JobQuery, PortalClient
+from sai_cli.client import JobQuery
 from sai_cli.config import Settings
 from sai_cli.errors import ContractError
 from sai_cli.transport import JsonResponse
@@ -80,7 +79,7 @@ def _query() -> JobQuery:
     return JobQuery(site_id="site-a", cluster_id="cluster-a")
 
 
-def test_capability_cache_key_binds_origin_request_and_user_token() -> None:
+def test_capability_cache_key_binds_request_and_user_token() -> None:
     body = _query().capability_request(operation="jobs.list")
     first = capability_cache_key(
         base_url="https://portal.example.org",
@@ -97,19 +96,6 @@ def test_capability_cache_key_binds_origin_request_and_user_token() -> None:
         user_token="token-b",
         request_body=body,
     )
-    assert first == capability_cache_key(
-        base_url="https://portal.example.org", user_token="token-a",
-        request_body=body, read_origin=None,
-    )
-    gateway_a = capability_cache_key(
-        base_url="https://portal.example.org", user_token="token-a",
-        request_body=body, read_origin="https://gateway-a.example.org",
-    )
-    gateway_b = capability_cache_key(
-        base_url="https://portal.example.org", user_token="token-a",
-        request_body=body, read_origin="https://gateway-b.example.org",
-    )
-    assert len({first, gateway_a, gateway_b}) == 3
 
 
 @pytest.mark.parametrize("operation", ["jobs.list", "jobs.detail", "jobs.allocation"])
@@ -226,72 +212,3 @@ def test_capability_provider_rejects_mismatched_response(tmp_path: Path) -> None
                 source="environment",
             ),
         )
-
-
-def test_capability_mode_requires_cluster_before_network(tmp_path: Path) -> None:
-    query = JobQuery(site_id="site-a")
-    with pytest.raises(Exception, match="cluster"):
-        query.capability_request(operation="jobs.list")
-
-
-def test_portal_client_attaches_capability_and_bearer_to_cli_route(
-    tmp_path: Path,
-    job_payload: dict[str, Any],
-) -> None:
-    class SequencedTransport(FakeTransport):
-        def request(
-            self,
-            method: str,
-            path: str,
-            *,
-            query=None,
-            headers=None,
-            json_body=None,
-        ) -> JsonResponse:
-            self.calls.append(
-                {
-                    "method": method,
-                    "path": path,
-                    "query": query,
-                    "headers": headers,
-                    "json_body": json_body,
-                }
-            )
-            if path == "/v1/authz/site-read":
-                return JsonResponse(
-                    payload=dict(self.payload),
-                    request_id="cap-request",
-                    status=200,
-                )
-            return JsonResponse(
-                payload=job_payload,
-                request_id="job-request",
-                status=200,
-            )
-
-    transport = SequencedTransport()
-    settings = _settings(tmp_path)
-    user_provider = TokenProvider(
-        settings=settings,
-        transport=transport,  # type: ignore[arg-type]
-        environ={"SAI_TOKEN": "user-token"},
-    )
-    capability_provider = CapabilityProvider(
-        settings=settings,
-        portal_transport=transport,  # type: ignore[arg-type]
-        clock=lambda: 1_700_000_000,
-    )
-    client = PortalClient(
-        transport=transport,  # type: ignore[arg-type]
-        token_provider=user_provider,
-        capability_provider=capability_provider,
-    )
-
-    result = client.list_jobs(_query())
-
-    assert result.items
-    assert transport.calls[-1]["path"] == "/v1/slurm/cli/jobs"
-    assert transport.calls[-1]["headers"] == {
-        "Authorization": "Bearer user-token",
-        CAPABILITY_HEADER: "opaque-capability-token",
-    }

@@ -53,7 +53,7 @@ def binary_endpoint(respond):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls
@@ -83,8 +83,7 @@ def invoke(tmp_path, origin, *, before=False, destination=None):
     return code, out.getvalue(), err.getvalue()
 
 
-@pytest.mark.parametrize("before", [False, True])
-@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("before,empty", [(False, False), (True, True)])
 def test_real_http_download_is_exact_private_binary_and_keeps_identity_at_center(tmp_path, before, empty):
     content = b"" if empty else bytes(range(256)) * (RANGE_BYTES // 256 + 1)
     with binary_endpoint(lambda call, _: response(content, call)) as (site, reads):

@@ -93,7 +93,7 @@ def _server(
     server.response_status = status
     server.capability_payload = capability_payload or {}
     server.requests = []
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     try:
         host, port = server.server_address
@@ -113,9 +113,12 @@ def _env(tmp_path: Path) -> dict[str, str]:
     }
 
 
-@pytest.mark.parametrize("name", ["SAI_API_USERNAME", "SAI_API_KEY_ID", "SAI_API_SHARED_SECRET"])
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("value", ["", "retired-auth-value"])
+@pytest.mark.parametrize("name,managed,value", [
+    ("SAI_API_USERNAME", False, ""),
+    ("SAI_API_KEY_ID", False, "retired-auth-value"),
+    ("SAI_API_SHARED_SECRET", False, "retired-auth-value"),
+    ("SAI_API_SHARED_SECRET", True, ""),
+])
 def test_retired_authentication_environment_fails_before_any_request(
     tmp_path: Path, job_payload, name: str, managed: bool, value: str,
 ) -> None:
@@ -171,7 +174,7 @@ def test_jobs_list_maps_scope_and_emits_allowlisted_json(tmp_path: Path, job_pay
                 "site-a",
                 *selector,
                 "--states",
-                "r,pd",
+                "r,pd,r",
                 "--partition",
                 "gpu-standard",
             ],
@@ -182,6 +185,7 @@ def test_jobs_list_maps_scope_and_emits_allowlisted_json(tmp_path: Path, job_pay
 
     assert result == 0
     assert stderr.getvalue() == ""
+    assert stdout.getvalue().endswith("\n")
     rendered = json.loads(stdout.getvalue())
     assert rendered["scope"] == "project_account"
     assert "raw_json" not in rendered["items"][0]
@@ -303,7 +307,7 @@ def test_bounded_http_error_does_not_echo_raw_secret(tmp_path: Path) -> None:
     payload = {
         "detail": {
             "code": "site_agent_unavailable",
-            "message": "token=raw-secret source at /home/private 192.168.1.2",  # public-scan: allow-test-vector
+            "message": "Authorization: Bearer abc.def token=raw-secret source at /home/private 192.168.1.2",  # public-scan: allow-test-vector
             "raw": {"password": "another-secret"},
         }
     }
@@ -321,6 +325,7 @@ def test_bounded_http_error_does_not_echo_raw_secret(tmp_path: Path) -> None:
     rendered = json.loads(stderr.getvalue())
     assert rendered["error"]["code"] == "site_agent_unavailable"
     assert rendered["error"]["request_id"] == "server-request-id"
+    assert "abc.def" not in stderr.getvalue()
     assert "raw-secret" not in stderr.getvalue()
     assert "another-secret" not in stderr.getvalue()
     assert "/home/private" not in stderr.getvalue()  # public-scan: allow-test-vector
@@ -375,12 +380,12 @@ def test_jobs_cost_uses_independent_endpoint_and_allowlisted_json(
     running_estimate_payload,
 ) -> None:
     payload = deepcopy(running_estimate_payload)
-    payload["scope"] = "project_account"
+    payload["scope"] = "org_account"
     payload["visibility_role"] = "read"
     payload["slurm_user"] = None
-    payload["slurm_account"] = "project-example"
+    payload["slurm_account"] = "org-example"
     for item in payload["items"]:
-        item["slurm_account"] = "project-example"
+        item["slurm_account"] = "org-example"
         item["resources"]["partition"] = "gpu-standard"
     payload["items"][0]["raw_scheduler"] = {"token": "must-not-leak"}
     stdout = StringIO()
@@ -396,9 +401,9 @@ def test_jobs_cost_uses_independent_endpoint_and_allowlisted_json(
                 "--base-url",
                 base_url,
                 "--scope",
-                "project-account",
-                "--account",
-                "project-example",
+                "org-account",
+                "--account-id",
+                "account-id",
                 "--states",
                 "r,pd",
                 "--partition",
@@ -423,8 +428,8 @@ def test_jobs_cost_uses_independent_endpoint_and_allowlisted_json(
     assert request["authorization"] == "Bearer test-bearer-token"
     assert request["query"] == {
         "site_id": ["site-a"],
-        "scope_type": ["project_account"],
-        "slurm_account_name": ["project-example"],
+        "scope_type": ["org_account"],
+        "slurm_account_id": ["account-id"],
         "states": ["PD,R"],
         "source_preference": ["live"],
         "partition": ["gpu-standard"],

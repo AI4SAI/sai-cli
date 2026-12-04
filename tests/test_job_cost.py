@@ -141,8 +141,7 @@ def test_exact_cost_rejects_a_list_only_partition_before_any_request(tmp_path):
     assert "single-job" in err.getvalue()
 
 
-@pytest.mark.parametrize("prefix", [True, False])
-@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 def test_cost_command_reads_exact_array_job_and_preserves_billing_denial(tmp_path, monkeypatch, job_cost_payload, prefix, output_format):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")

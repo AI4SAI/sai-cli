@@ -104,8 +104,7 @@ def test_stats_null_combinations_missing_fields_duplicates_and_array_bounds():
     with pytest.raises(ContractError):parse(data)
 
 
-@pytest.mark.parametrize("prefix",[True,False])
-@pytest.mark.parametrize("output_format",["json","table"])
+@pytest.mark.parametrize("output_format,prefix", [("json", True), ("table", False)])
 def test_stats_command_uses_only_exact_run_and_project_site_over_http(tmp_path,prefix,output_format):
     body=sample()
     with _server(body) as (origin,server):

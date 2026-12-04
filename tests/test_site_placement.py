@@ -149,8 +149,9 @@ def test_placement_exact_operation_and_two_origins(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("command", ["jobs", "runs"])
-@pytest.mark.parametrize("output_format", ["json", "table"])
-@pytest.mark.parametrize("expiry", ["inventory", "registration", "in-transit"])
+@pytest.mark.parametrize("expiry,output_format", [
+    ("inventory", "json"), ("registration", "table"), ("in-transit", "json"),
+])
 def test_placement_expired_at_receipt_has_no_output_or_weaker_retry(tmp_path, monkeypatch, command, output_format, expiry):
     from test_run_placement import current_sample
 

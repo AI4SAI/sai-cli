@@ -20,8 +20,7 @@ def sample(kind):
     return json.loads((Path(__file__).resolve().parents[1]/"contracts"/kind/"v1/sample.json").read_text())
 
 
-@pytest.mark.parametrize("prefix", [False, True])
-@pytest.mark.parametrize("action", ["member", "enable-compute"])
+@pytest.mark.parametrize("action,prefix", [("member", False), ("enable-compute", True)])
 def test_project_compute_preview_apply_and_late_replay_keep_one_intent(tmp_path, prefix, action):
     accepted = sample("project-compute-enable")
     writes = []

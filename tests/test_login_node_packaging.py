@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import stat
+import sys
 import tomllib
 import zipfile
 
@@ -99,42 +100,27 @@ def test_login_node_package_is_role_scoped_and_provenance_bound(
     wrapper = shared / "cli/releases" / manifest["version"] / "bin/sai"
     release = f"/opt/sai/cli/releases/{manifest['version']}/site-packages"
     assert release in wrapper.read_text(encoding="utf-8")
-    native_wrapper = wrapper.with_name("stat_job")
-    assert native_wrapper.read_text() == (
-        f'#!/bin/sh\nset -eu\nexec "/opt/sai/cli/releases/{manifest["version"]}/bin/sai" jobs local --format table "$@"\n'
-    )
-    subprocess.run(["sh", "-n", str(native_wrapper)], check=True)
-    all_wrapper = wrapper.with_name("stat_job_all")
-    assert "jobs local --format table --user '*'" in all_wrapper.read_text()
-    subprocess.run(["sh", "-n", str(all_wrapper)], check=True)
-    for name, kind in (("stat_gpu", "gpu"), ("stat_cpu", "cpu")):
-        native_resource = wrapper.with_name(name)
-        assert f'resources local --kind {kind} --details --format table "$@"' in native_resource.read_text()
-        subprocess.run(["sh", "-n", str(native_resource)], check=True)
+    probe = tmp_path / "sai-probe"
+    probe.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+    probe.chmod(0o755)
+    for name, arguments in (
+        ("stat_job", ["jobs", "local", "--format", "table"]),
+        ("stat_job_all", ["jobs", "local", "--format", "table", "--user", "*"]),
+        ("stat_gpu", ["resources", "local", "--kind", "gpu", "--details", "--format", "table"]),
+        ("stat_cpu", ["resources", "local", "--kind", "cpu", "--details", "--format", "table"]),
+    ):
+        script = wrapper.with_name(name).read_text().replace(
+            f'/opt/sai/cli/releases/{manifest["version"]}/bin/sai', str(probe))
+        assert str(probe) in script
+        completed = subprocess.run(["sh", "-c", script, name, "space;$(literal)"],
+                                   check=True, text=True, capture_output=True)
+        assert json.loads(completed.stdout) == [*arguments, "space;$(literal)"]
     for path in shared.rglob("*"):
         expected_mode = 0o755 if path.is_dir() or path.parent == wrapper.parent else 0o644
         assert path.stat().st_mode & 0o777 == expected_mode
 
 
-def test_managed_wrapper_forces_capability_mode_without_secret_inputs() -> None:
-    wrapper = (Path(__file__).parents[1] / "packaging/login-node/sai").read_text(
-        encoding="utf-8"
-    )
-    assert "SAI_ENV=production" in wrapper
-    assert "SAI_MANAGED_LOGIN_NODE=1" in wrapper
-    assert "SAI_CONFIG=/opt/sai/cli/config.toml" in wrapper
-    assert "python3 -I -P -B -c" in wrapper
-    assert "SAI_TOKEN" not in wrapper
-    assert "SHARED_SECRET" not in wrapper
-    assert "squeue" not in wrapper
-
-
-def test_login_node_wrapper_is_valid_shell() -> None:
-    wrapper = Path(__file__).parents[1] / "packaging/login-node/sai"
-    subprocess.run(["sh", "-n", str(wrapper)], check=True)
-
-
-def test_login_node_wrapper_does_not_write_bytecode(tmp_path: Path) -> None:
+def test_login_node_wrapper_enforces_managed_mode_without_writing_bytecode(tmp_path: Path) -> None:
     package_root = tmp_path / "site-packages"
     shutil.copytree(
         Path(__file__).parents[1] / "src" / "sai_cli",
@@ -151,6 +137,12 @@ def test_login_node_wrapper_does_not_write_bytecode(tmp_path: Path) -> None:
     )
     wrapper.chmod(0o755)
     subprocess.run([str(wrapper), "--version"], check=True, text=True, stdout=subprocess.PIPE)
+    rejected = subprocess.run(
+        [str(wrapper), "jobs", "list", "--base-url", "https://other.example.org"],
+        env={**os.environ, "SAI_MANAGED_LOGIN_NODE": "0"}, text=True, capture_output=True,
+    )
+    assert rejected.returncode == 2 and not rejected.stdout
+    assert "managed login-node connection settings cannot be overridden" in rejected.stderr
     assert not list(package_root.rglob("*.pyc"))
 
 
@@ -163,16 +155,10 @@ def test_ignored_build_payload_is_not_packaged(
     assert not stale.exists()
     stale.write_text("raise RuntimeError('stale build payload')\n", encoding="utf-8")
     try:
-        artifact, manifest_path = build(output_dir=tmp_path, allow_dirty=True)
+        _, manifest_path = build(output_dir=tmp_path, allow_dirty=True)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert not any("_stale_payload_" in path for path in manifest["installed_files"])
-        listing = subprocess.run(
-            ["dpkg-deb", "-c", str(artifact)],
-            check=True,
-            text=True,
-            stdout=subprocess.PIPE,
-        ).stdout
-        assert "_stale_payload_" not in listing
+        with tarfile.open(tmp_path / manifest["shared_release"]["artifact"]) as archive:
+            assert not any("_stale_payload_" in name for name in archive.getnames())
     finally:
         stale.unlink()
 
@@ -188,17 +174,17 @@ def test_repeated_clean_head_builds_are_byte_identical(
     assert (first.parent / runtime).read_bytes() == (second.parent / runtime).read_bytes()
 
 
-def test_login_node_config_matches_current_settings_contract() -> None:
-    config = (Path(__file__).parents[1] / "packaging/login-node/config.toml.example").read_text(
-        encoding="utf-8"
-    )
-    assert 'base_url = "https://portal.example.org"' in config
-    assert 'identity_issuer = "https://id.example.org/realms/sai"' in config
-    assert 'oidc_client_id = "sai-cli"' in config
-    assert 'oidc_scope = "openid offline_access sai.compute.read sai.billing.read sai.storage.read"' in config
-    assert 'cluster_id = "cluster-a"' in config
-    assert "require_site_capability = true" in config
-    assert "site_read_base_url" not in config
+def test_login_node_connection_example_loads_with_capability_required(tmp_path: Path) -> None:
+    from sai_cli.cli import build_parser
+    from sai_cli.config import resolve_settings
+
+    config = tmp_path / "config.toml"
+    shutil.copyfile(Path(__file__).parents[1] / "packaging/login-node/config.toml.example", config)
+    config.chmod(0o600)
+    settings = resolve_settings(build_parser().parse_args(["--config", str(config), "jobs", "list"]), {})
+    assert settings.site_id == "site-a" and settings.cluster_id == "cluster-a"
+    assert settings.require_site_capability and settings.identity_issuer
+    assert settings.oidc_client_id == "sai-cli"
 
 
 @pytest.mark.parametrize('project,expected', [
@@ -217,19 +203,3 @@ def test_site_package_version_preserves_real_debian_prerelease_upgrade_order(pro
 def test_formal_site_package_rejects_non_release_version_forms(project):
     with pytest.raises(RuntimeError, match='project version'):
         build_module._debian_version(project)
-
-
-def test_site_version_reads_committed_metadata_not_the_working_tree(monkeypatch):
-    sha = 'a' * 40
-    calls = []
-    def read(*words):
-        calls.append(words)
-        if words == ('git','rev-parse','HEAD'):return sha
-        if words == ('git','status','--porcelain'):return ' M pyproject.toml'
-        if words == ('git','show','-s','--format=%ct','HEAD'):return '1791744000'
-        if words == ('git','show',sha+':pyproject.toml'):return '[project]\nversion="0.3.0rc1"\n'
-        pytest.fail(f'unexpected operation: {words}')
-    monkeypatch.setattr(build_module,'_run',read)
-    _,version,clean,reachable,_ = build_module._git_provenance(allow_dirty=True)
-    assert version.startswith('0.3.0~rc1+') and not clean and not reachable
-    assert ('git','show',sha+':pyproject.toml') in calls

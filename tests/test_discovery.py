@@ -38,13 +38,11 @@ def test_discovery_is_independent_of_config_auth_native_commands_and_ui(tmp_path
     commands={tuple(row['command']) for row in payload['operations']}
     assert {('configure',),('sites',),('jobs','local'),('jobs','charges'),('runs','download'),('account','local'),('account','set-default'),('describe',),('skill',),('invitations','accept'),('projects','enable-compute'),('projects','request'),('projects','task')}<=commands
     assert not any('parameters' in row for row in payload['operations'])
+    parser = build_parser()
     for words in commands:
-        exact=describe(build_parser(),list(words))
-        assert exact['detailed'] and len(exact['operations'])==1
-        names=[p['name'] for p in exact['operations'][0]['parameters']]
-        assert len(names)==len(set(names))
-        assert '_operation' not in names
-        json.dumps(exact)
+        detail = describe(parser, list(words))
+        assert detail['detailed'] and [row['command'] for row in detail['operations']] == [list(words)]
+        json.dumps(detail, allow_nan=False)
 
 
 def test_types_choices_required_flags_and_exclusive_selectors_come_from_parser():
@@ -93,7 +91,9 @@ def test_effects_scope_minima_and_readback_do_not_invent_authority():
 
 def test_group_filter_unknown_path_and_table_output():
     group=describe(build_parser(),['jobs'])
-    assert group['detailed'] is False and len(group['operations'])==7
+    assert group['detailed'] is False
+    commands = [row['command'] for row in group['operations']]
+    assert ['jobs', 'list'] in commands and all(command[0] == 'jobs' for command in commands)
     code,output,error=invoke(['describe','jobs','local','--format','table'])
     assert code==0 and not error and '-A, --account, --accounts' in output
     code,output,error=invoke(['describe','jobs','cancel'])

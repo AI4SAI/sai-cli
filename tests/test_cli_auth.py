@@ -129,7 +129,7 @@ def _server() -> Iterator[tuple[str, _AuthServer]]:
     server = _AuthServer(("127.0.0.1", 0), _AuthHandler)
     server.requests = []
     server.access_scopes = {}
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     try:
         host, port = server.server_address
@@ -231,6 +231,8 @@ def test_legacy_environment_token_status_does_not_require_identity(tmp_path: Pat
     assert payload["authenticated"] is True
     assert payload["source"] == "environment"
     assert "compat-token" not in stdout.getvalue()
+    assert not (tmp_path / "data").exists()
+    assert not (tmp_path / "cache").exists()
 
 
 def test_device_login_without_identity_issuer_is_bounded(tmp_path: Path) -> None:

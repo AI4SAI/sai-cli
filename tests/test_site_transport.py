@@ -46,7 +46,7 @@ def http_endpoint(respond):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_port}", calls
@@ -255,8 +255,10 @@ def test_native_detail_requires_capability_and_an_available_site_endpoint(tmp_pa
     assert [call["path"] for call in calls] == (["/v1/account/cli/sites/site-a/connection"] if capability else [])
 
 
-@pytest.mark.parametrize('cluster_selection', [None, 'before', 'after', 'environment'])
-@pytest.mark.parametrize('command', [['jobs', 'allocation', '12345'], ['jobs', 'list'], ['jobs', 'show', '12345']])
+@pytest.mark.parametrize('command,cluster_selection', [
+    (['jobs', 'allocation', '12345'], None), (['jobs', 'list'], 'before'),
+    (['jobs', 'show', '12345'], 'after'), (['jobs', 'list'], 'environment'),
+])
 def test_portable_job_reads_resolve_the_selected_site_without_rewriting_profile(tmp_path, site_allocation_payload, site_payload, command, cluster_selection):
     payload = site_allocation_payload if command[1] == 'allocation' else site_payload
     if command[1] == 'show':

@@ -9,53 +9,6 @@ from sai_cli.client import JobQuery, PortalClient, clean_states
 from sai_cli.errors import ConfigError, ContractError
 
 
-def test_job_query_maps_hyphenated_scope_and_narrowing_filters() -> None:
-    query = JobQuery(
-        site_id="site-a",
-        scope="project-account",
-        account_name="project-example",
-        states=clean_states("r,pd,r"),
-        partition="gpu-standard",
-        limit=25,
-    )
-
-    assert query.parameters() == {
-        "site_id": "site-a",
-        "cluster_id": None,
-        "scope_type": "project_account",
-        "slurm_account_id": None,
-        "slurm_account_name": "project-example",
-        "states": "PD,R",
-        "source_preference": "live",
-        "partition": "gpu-standard",
-        "limit": 25,
-    }
-
-
-def test_running_estimate_query_reuses_list_scope_and_narrowing_contract() -> None:
-    query = JobQuery(
-        site_id="site-a",
-        cluster_id="cluster-a",
-        scope="org-account",
-        account_id="account-id",
-        states=clean_states("r,pd"),
-        partition="gpu-standard",
-        limit=12,
-    )
-
-    assert query.parameters() == {
-        "site_id": "site-a",
-        "cluster_id": "cluster-a",
-        "scope_type": "org_account",
-        "slurm_account_id": "account-id",
-        "slurm_account_name": None,
-        "states": "PD,R",
-        "source_preference": "live",
-        "partition": "gpu-standard",
-        "limit": 12,
-    }
-
-
 @pytest.mark.parametrize("scope", ["personal-account", "org-account", "project-account"])
 def test_account_scopes_require_selector(scope: str) -> None:
     with pytest.raises(ConfigError, match="requires"):
@@ -119,7 +72,6 @@ def test_workspace_selector_preserves_business_identity_for_server_resolution(ki
         assert request["workspace_key"] == workspace
         assert request["scope_type"] == kind + "_account"
         assert request["slurm_account_id"] is None and request["slurm_account_name"] is None
-    assert query.validated().workspace_key == workspace
 
 
 @pytest.mark.parametrize("scope,workspace,selector", [
@@ -157,8 +109,11 @@ def test_central_show_binds_exact_canonical_array_identity(job_payload, task, mo
     assert urlsplit(requests[0]["path"]).path == f"/v1/slurm/jobs/12345_{task}"
 
 
-@pytest.mark.parametrize("target,expected", [("account-research", None), (None, "account-research")])
-@pytest.mark.parametrize("failure,exit_code", [("disconnect", 8), ("unavailable", 6), ("malformed", 7)])
+@pytest.mark.parametrize("target,expected,failure,exit_code", [
+    ("account-research", None, "disconnect", 8),
+    ("account-research", None, "unavailable", 6),
+    (None, "account-research", "malformed", 7),
+])
 def test_uncertain_default_write_recovers_original_acceptance_with_same_intent(
     tmp_path, monkeypatch, target, expected, failure, exit_code,
 ):

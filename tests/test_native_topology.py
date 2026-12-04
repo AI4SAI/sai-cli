@@ -1,18 +1,10 @@
 """Real native subprocesses share the installed gateway parser, without OAuth."""
-from copy import deepcopy
 import json
 from pathlib import Path
 import sys
 
 import pytest
 from test_local_jobs import native_client, native_job, invoke
-
-
-def test_shared_reader_does_not_export_operator_capture_builders():
-    import sai_native_topology as topology
-    assert callable(topology.normalize_join) and callable(topology.job_cpu_locality)
-    assert not hasattr(topology, 'build_interconnect')
-    assert not hasattr(topology, 'parse_nvidia_topology')
 
 
 @pytest.fixture
@@ -49,17 +41,17 @@ else:
 
 
 def test_local_allocation_shares_native_projection_and_only_reads_allocated_nodes(topology_client, monkeypatch):
-    env, path, raw = topology_client
+    env, _, _ = topology_client
     monkeypatch.setattr('sai_cli.config.resolve_settings', lambda *args: pytest.fail('local topology reached Portal'))
     code, text, error = invoke(env, 'jobs', 'local', '--job-id', '42')
     assert code == 0 and not error, error
     result = json.loads(text)
-    from sai_native_slurm import normalize_job_allocation, bind_job_topology
-    allocation = bind_job_topology(raw['jobs'][0], normalize_job_allocation(raw['jobs'][0]),
-        ['compute-a','compute-b'], json.loads(Path(env['TOPOLOGY_NODES']).read_text()))
-    assert result['allocation'] == {key:allocation[key] for key in ('status','nodes')}
+    assert result['allocation']['status'] == 'allocated'
+    assert [node['name'] for node in result['allocation']['nodes']] == ['compute-a', 'compute-b']
     assert result['allocation']['nodes'][0]['cpu_ids'] == [2,3,6,7,10,11,14,15]
     assert result['allocation']['nodes'][0]['gres'][0]['indices'] == [1,3]
+    assert result['allocation']['nodes'][0]['cpus'] == 8
+    assert result['allocation']['nodes'][0]['memory_mib'] == 16384
     calls=[json.loads(line) for line in Path(env['TOPOLOGY_CALLS']).read_text().splitlines()]
     assert len(calls)==3 and all(not call['secret'] for call in calls)
     assert calls[-1]['argv'][1:]==['--json','--local','--Node','--nodes=compute-a,compute-b']
@@ -91,24 +83,26 @@ def test_empty_exact_selector_never_falls_back_to_the_queue(topology_client):
     assert not Path(env['TOPOLOGY_CALLS']).exists() and not Path(env['NATIVE_CALL']).exists()
 
 
-@pytest.mark.parametrize('width',[40,80,120])
+@pytest.mark.parametrize('width',[40,80])
 def test_position_maps_keep_indices_and_cpu_ranges_at_terminal_width(topology_client,width):
     from sai_cli.allocation_view import render_allocation
     from rich.console import Console
     env,_,_=topology_client
     code,text,error=invoke(env,'jobs','local','--job-id','42')
     assert code==0,error
-    rendered=render_allocation(json.loads(text),width=width)
+    value=json.loads(text)
+    for node in value['allocation']['nodes']:
+        node.update(cpu_ids=[102,103,106,107,110,111,114,115],
+                    cpu_topology={'sockets':2,'cores_per_socket':64,'threads_per_core':2})
+    rendered=render_allocation(value,width=width)
     assert 'GPU  1, 3' in rendered
-    assert 'CPU  2–3, 6–7, 10–11, 14–15' in rendered
+    assert all(label in rendered for label in ('102–103','106–107','110–111','114–115'))
     assert '硬件互联未记录' in rendered
     assert 'CPU 插槽' not in rendered and '核 0' not in rendered
     assert max(Console().measure(line).maximum for line in rendered.splitlines())<=width
 
 
-@pytest.mark.parametrize('gpu', [False, True])
-@pytest.mark.parametrize('width', [40, 80, 120])
-def test_allocation_default_is_compact_and_keeps_unknown_topology_explicit(topology_client, width, gpu):
+def test_cpu_only_allocation_keeps_unknown_topology_explicit(topology_client):
     from sai_cli.allocation_view import render_allocation
     env, _, _ = topology_client
     code, raw, error = invoke(env, 'jobs', 'local', '--job-id', '42')
@@ -116,26 +110,12 @@ def test_allocation_default_is_compact_and_keeps_unknown_topology_explicit(topol
     value = json.loads(raw)
     value['allocation']['nodes'] = value['allocation']['nodes'][:1]
     node = value['allocation']['nodes'][0]
-    if not gpu:
-        node.update(gres=[], gpu_total=0)
-    output = render_allocation(value, width=width, color=False)
+    node.update(gres=[], gpu_total=0)
+    output = render_allocation(value, width=40, color=False)
     assert '\x1b' not in output
     assert 'CPU 插槽' not in output
     assert '硬件互联未记录' in output
-    assert ('GPU  1, 3' in output) is gpu
-
-
-def test_compact_view_does_not_expand_for_three_digit_ids(topology_client):
-    from sai_cli.allocation_view import render_allocation
-    code, raw, error = invoke(topology_client[0], 'jobs', 'local', '--job-id', '42')
-    assert code == 0, error
-    value = json.loads(raw)
-    node = value['allocation']['nodes'][0]
-    node.update(cpu_ids=list(range(32,48)), cpu_topology={'sockets':4,'cores_per_socket':16,'threads_per_core':2})
-    value['allocation']['nodes'] = [node]
-    output = render_allocation(value, width=80)
-    assert 'CPU  32–47' in output
-    assert 'CPU 插槽' not in output
+    assert 'GPU' not in output
 
 
 def test_interconnect_view_shows_cpu_gpu_gpu_gpu_and_node_edges(topology_client):

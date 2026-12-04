@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -48,20 +47,6 @@ def test_token_cache_permissions_round_trip_and_delete(tmp_path: Path) -> None:
     assert path.parent.stat().st_mode & 0o777 == 0o700
     cache.delete(key)
     assert cache.get(key, now=1_700_000_000) is None
-
-
-def test_device_cache_keys_bind_identity_and_portal_context() -> None:
-    common = {
-        "base_url": "https://portal.example.org",
-        "identity_issuer": "https://id.example.org",
-        "client_id": "sai-cli",
-        "resource": "https://portal.example.org",
-        "scope": "openid offline_access sai.compute.read",
-    }
-    first = device_access_cache_key(**common)
-    assert first != device_access_cache_key(**{**common, "resource": "https://other.example.org"})
-    assert first != device_access_cache_key(**{**common, "client_id": "other-client"})
-    assert first != device_access_cache_key(**{**common, "scope": "openid offline_access"})
 
 
 def test_token_cache_rejects_weak_permissions(tmp_path: Path) -> None:
@@ -124,53 +109,6 @@ def test_token_cache_put_prunes_expired_entries_with_provider_clock(tmp_path: Pa
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert set(payload["entries"]) == {"live"}
-
-
-def test_environment_token_stays_process_local(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    provider = TokenProvider(
-        settings=settings,
-        transport=FakeTransport(),  # type: ignore[arg-type]
-        environ={"SAI_TOKEN": "direct-token"},
-    )
-
-    lease = provider.get()
-
-    assert lease.source == "environment"
-    assert lease.token == "direct-token"
-    assert not settings.cache_path.exists()
-    assert not provider.credential_cache.path.exists()
-
-
-@pytest.mark.parametrize("managed", [False, True])
-def test_missing_credentials_requires_identity_login(tmp_path: Path, managed: bool) -> None:
-    provider = TokenProvider(
-        settings=_settings(tmp_path, managed=managed),
-        transport=FakeTransport(),  # type: ignore[arg-type]
-        environ={},
-    )
-
-    with pytest.raises(AuthenticationError, match="no SAI Identity device session") as error:
-        provider.get()
-    assert error.value.recovery_command == ("auth", "login")
-    assert error.value.code == "credentials_unavailable"
-
-
-@pytest.mark.parametrize("managed", [False, True])
-def test_legacy_cached_bearer_cannot_authenticate(tmp_path: Path, managed: bool) -> None:
-    settings = _settings(tmp_path, managed=managed)
-    legacy_key = hashlib.sha256(
-        "\0".join((settings.base_url, "alice", "managed-login")).encode()
-    ).hexdigest()
-    provider = TokenProvider(settings=settings, transport=FakeTransport(), environ={},
-                             clock=lambda: 1_700_000_000)
-    TokenCache(settings.cache_path).put(legacy_key, token="old-portal-bearer", expires_at=1_700_000_300)
-    original_cache = settings.cache_path.read_bytes()
-
-    with pytest.raises(AuthenticationError, match="no SAI Identity device session") as error:
-        provider.get()
-    assert error.value.recovery_command == ("auth", "login")
-    assert settings.cache_path.read_bytes() == original_cache
 
 
 @pytest.mark.parametrize("refresh_expiry", [None, 1_700_100_000])

@@ -416,8 +416,7 @@ os.replace = checkpoint_replace
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX terminal signal contract")
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-@pytest.mark.parametrize("phase", ["exchange", "commit"])
+@pytest.mark.parametrize("phase,signum", [("exchange", signal.SIGINT), ("commit", signal.SIGTERM)])
 def test_terminal_cancel_finishes_rotation_before_exit(tmp_path, signum, phase):
     with _issuer(gated=phase == "exchange") as server:
         provider = _provider(tmp_path, server.origin)

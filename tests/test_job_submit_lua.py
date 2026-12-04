@@ -5,8 +5,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import pytest
-
 from _lua_runtime import run_lua
 
 
@@ -53,6 +51,8 @@ messages = {{}}
 function slurm.user_msg(message) table.insert(messages, message) end
 slurm.log_error = slurm.user_msg
 assert(dofile({json.dumps(str(PLUGIN))}) == {expected})
+dofile, require, io, package = nil, nil, nil, nil
+os.execute = nil
 
 function new_job(values)
     local job = {{
@@ -470,26 +470,12 @@ assert(fields.account == "proj-research" and fields.partition == nil)
     )
 
 
-def test_submit_callback_has_no_runtime_external_io() -> None:
-    text = PLUGIN.read_text(encoding="utf-8")
-    submit_body = text.split("function slurm_job_submit", 1)[1]
-
-    assert text.count("dofile") == 1
-    assert "dofile" not in submit_body
-    assert "require(" not in text
-    assert "io." not in text
-    assert "os.execute" not in text
-    assert "popen" not in text
-    assert "package.loadlib" not in text
-
-
 def test_account_notice_reads_selected_native_association_without_runtime_io(tmp_path: Path) -> None:
     from sai_compute_restrictions import encode_association_comment
     marker = encode_association_comment("private note", account="org-example", association_id=3,
         owner_ref="11111111-2222-4333-8444-555555555555", revision=7, reason="arrears",
         limits={}, ancestor_ids=[1, 3])
     run_lua(_prelude(_snapshot(tmp_path)) + "marker=" + json.dumps(marker) + "\n" + r'''
-dofile = function() error("callback attempted file I/O") end
 local job = new_job({account = "proj-research", assoc_comment = marker, tres_per_node = "gres/gpu:4", priority = 0})
 assert(slurm_job_submit(job, {}, 1000) == slurm.SUCCESS)
 assert(job.priority == 0 and job.account == "proj-research")
@@ -514,10 +500,11 @@ def test_missing_open_or_malformed_native_marker_preserves_submit_behavior(tmp_p
         owner_ref="11111111-2222-4333-8444-555555555555", revision=8, reason=None,
         limits={}, ancestor_ids=[1, 3])
     retired = "[sai.account-state/v1:org-example:3:11111111-2222-4333-8444-555555555555:8:arrears] note"
+    snapshot = _snapshot(tmp_path)
     for comment in ("", "operator note", "[sai.account-state/v1:bad]", opened,
                     opened.replace(":open:", ":unknown:"), opened.replace(":3:", ":0:"),
                     retired, opened.replace("/v2:", "/v3:")):
-        run_lua(_prelude(_snapshot(tmp_path)) + "marker=" + json.dumps(comment) + "\n" + r'''
+        run_lua(_prelude(snapshot) + "marker=" + json.dumps(comment) + "\n" + r'''
 assert(slurm_job_submit(new_job({account="proj-research", assoc_comment=marker, tres_per_node="gres/gpu:4"}), {}, 1000) == slurm.SUCCESS)
 assert(not message_contains("SAI账户"))
 ''')

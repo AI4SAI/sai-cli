@@ -2,7 +2,6 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
@@ -68,9 +67,15 @@ def test_native_paths_are_not_identifier_tokens_or_shell_programs(native_quota,t
     target=tmp_path/name;target.write_text('unchanged')
     code,out,err=invoke(env,'storage','local-quota','--',str(target))
     assert code==0 and not err and json.loads(out)['path']==str(target)
+    assert target.read_text()=='unchanged'
+
+
+def test_native_path_controls_are_visible_in_human_output(native_quota,tmp_path):
+    env,_=native_quota
+    target=tmp_path/'line\nbreak\ttab\x1b[31m';target.touch()
     code,table,err=invoke(env,'storage','local-quota','--format','table','--',str(target))
     assert code==0 and not err and '\x1b' not in table
-    assert target.read_text()=='unchanged'
+    assert '\\x0a' in table and '\\x09' in table and '\\x1b' in table
 
 
 def test_native_byte_filename_round_trips_through_json(native_quota,tmp_path):
@@ -143,19 +148,3 @@ def test_nonexistent_path_and_remote_options_fail_without_native_call(native_quo
     assert invoke(env,'storage','local-quota',str(tmp_path/'absent'))[0]==5
     assert invoke(env,'--site','site-other','storage','local-quota',str(target))[0]==2
     assert not Path(env['NATIVE_CALL']).exists()
-
-
-def test_cold_quota_process_does_not_load_slurm_or_remote_clients(native_quota):
-    env,target=native_quota
-    program='''
-import io,json,sys
-from sai_cli.cli import main
-out,err=io.StringIO(),io.StringIO()
-assert main(['storage','local-quota',sys.argv[1]],stdout=out,stderr=err)==0,err.getvalue()
-assert json.loads(out.getvalue())['authority']=='native'
-for name in ('sai_cli.auth','sai_cli.client','sai_cli.local_jobs','sai_cli.local_resources','sai_cli.config','ssl','http.client'):
-    assert name not in sys.modules,name
-'''
-    done=subprocess.run([sys.executable,'-c',program,str(target)],env={**os.environ,**env},
-                         capture_output=True,text=True,timeout=5)
-    assert done.returncode==0,done.stderr

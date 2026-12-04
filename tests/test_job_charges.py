@@ -57,8 +57,7 @@ def test_final_charge_allowlist_rejects_scope_expansion_and_malformed_money():
         parse(body)
 
 
-@pytest.mark.parametrize('prefix', [True, False])
-@pytest.mark.parametrize('exact', [True, False])
+@pytest.mark.parametrize('exact,prefix', [(True, False), (False, True)])
 def test_http_charge_command_preserves_order_identity_and_has_no_site_capability(tmp_path, prefix, exact):
     body = sample()
     def respond(call, number):

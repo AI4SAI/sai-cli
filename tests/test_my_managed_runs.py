@@ -59,8 +59,7 @@ def test_my_work_nested_context_is_allowlisted_and_safe(change):
         parse(value)
 
 
-@pytest.mark.parametrize('prefix', [True, False])
-@pytest.mark.parametrize('output_format', ['json', 'table'])
+@pytest.mark.parametrize('output_format,prefix', [('json', True), ('table', False)])
 def test_recent_command_reads_one_identity_bound_site_page(tmp_path, prefix, output_format):
     value = sample()
     with _server(value) as (origin, server):

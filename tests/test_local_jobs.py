@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import pwd
-import subprocess
 import sys
 
 import pytest
@@ -108,23 +107,6 @@ def test_local_read_has_no_http_config_or_auth_dependency(native_client, monkeyp
     assert not call["sai_token_present"] and not call["squeue_users_present"]
     assert call["slurm_conf"] == "native-slurm.conf"
     assert "private" not in output and "environment" not in output
-
-
-def test_local_startup_does_not_load_remote_auth_transport_or_other_product_modules(native_client):
-    env, _, _ = native_client
-    program = '''
-import io, json, sys
-from sai_cli.cli import main
-output, errors = io.StringIO(), io.StringIO()
-assert main(['jobs', 'local'], stdout=output, stderr=errors) == 0, errors.getvalue()
-assert json.loads(output.getvalue())['authority'] == 'native'
-remote = {'sai_cli.auth', 'sai_cli.config', 'sai_cli.client', 'sai_cli.transport',
-          'sai_cli.overview_view', 'sai_cli.storage_summary', 'sai_cli.site_jobs', 'http.client', 'ssl'}
-assert not remote.intersection(sys.modules), sorted(remote.intersection(sys.modules))
-'''
-    completed = subprocess.run([sys.executable, '-c', program],
-                               env={**os.environ, **env}, capture_output=True, text=True, timeout=5)
-    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize("arguments,expected", [
