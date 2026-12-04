@@ -110,3 +110,8 @@ class NetworkError(SaiCliError):
         request_id: str | None = None,
     ) -> None:
         super().__init__(code=code, message=message, exit_code=EXIT_NETWORK, request_id=request_id)
+
+
+class OperationInterrupted(SaiCliError):
+    def __init__(self) -> None:
+        super().__init__(code="interrupted", message="operation interrupted", exit_code=130)

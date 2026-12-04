@@ -81,13 +81,9 @@ def test_recent_never_accepts_an_actor_or_unbounded_request(tmp_path, arguments)
     with _server(sample()) as (origin, server):
         stdout, stderr = StringIO(), StringIO()
         args = ['runs', 'recent', '--site', 'site-a', '--base-url', origin, *arguments]
-        if arguments[0] in {'--workspace-key', '--user'}:
-            with pytest.raises(SystemExit) as error:
-                main(args, environ=_env(tmp_path), stdout=stdout, stderr=stderr)
-            code = error.value.code
-        else:
-            code = main(args, environ=_env(tmp_path), stdout=stdout, stderr=stderr)
+        code = main(args, environ=_env(tmp_path), stdout=stdout, stderr=stderr)
     assert code == 2 and stdout.getvalue() == '' and not server.requests
+    assert json.loads(stderr.getvalue())['error']['code'] == 'configuration_invalid'
 
 
 @pytest.mark.parametrize('fault', [None, 'wrong_reference', 'wrong_workspace', 'truncated'])

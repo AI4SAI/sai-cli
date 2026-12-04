@@ -10,9 +10,10 @@ from urllib.parse import quote, urljoin
 
 from .auth import TokenLease, TokenProvider
 from .capability import CAPABILITY_HEADER, CapabilityLease, CapabilityProvider
+from .cancellation import recover_interrupted_request
 from .catalog import ResourceCatalog
 from .contracts import AccountStatus, JobCostResult, JobResult, RunningEstimateResult
-from .errors import AuthenticationError, ConfigError, ContractError, NetworkError, NotFoundError, SaiCliError, UnavailableError
+from .errors import AuthenticationError, ConfigError, ContractError, NetworkError, NotFoundError, OperationInterrupted, SaiCliError, UnavailableError
 from .overview import AccountOverview
 from .default_account import DefaultAccountChange, DefaultAccountState
 from .job_web_context import JobWebContext
@@ -505,11 +506,12 @@ class PortalClient:
         expected = {field: current.values["member"][field] for field in ("role", "compute_enabled", "valid_from", "expires_at")}
         lease = self.token_provider.get()
         try:
-            response = self.transport.request("POST", f"/v1/account/cli/projects/{quote(project, safe='')}/members/{quote(member, safe='')}/enable-compute",
-                headers={"Authorization": f"Bearer {lease.token}", "Idempotency-Key": key},
-                json_body={"site_id": current.values["site_id"], "expected": expected})
-            return ProjectCompute.parse(response.payload, schema="project.compute-enable/v1", request_id=response.request_id,
-                                        key=key, project_id=project, membership_id=member)
+            with recover_interrupted_request():
+                response = self.transport.request("POST", f"/v1/account/cli/projects/{quote(project, safe='')}/members/{quote(member, safe='')}/enable-compute",
+                    headers={"Authorization": f"Bearer {lease.token}", "Idempotency-Key": key},
+                    json_body={"site_id": current.values["site_id"], "expected": expected})
+                return ProjectCompute.parse(response.payload, schema="project.compute-enable/v1", request_id=response.request_id,
+                                            key=key, project_id=project, membership_id=member)
         except SaiCliError as exc:
             if isinstance(exc, ConfigError) and exc.code in {
                 "project_compute_not_ready", "project_compute_already_enabled", "project_compute_site_not_ready",
@@ -517,7 +519,7 @@ class PortalClient:
                 "workspace_membership_change_pending",
             }:
                 exc.recovery_command = ("projects", "member", project, member, "--site", current.values["site_id"])
-            elif isinstance(exc, (NetworkError, UnavailableError, ContractError)) or (
+            elif isinstance(exc, (NetworkError, UnavailableError, ContractError, OperationInterrupted)) or (
                 isinstance(exc, ConfigError) and exc.code == "idempotency_conflict"
             ):
                 exc.recovery_command = ("projects", "request", key)
@@ -565,14 +567,15 @@ class PortalClient:
             path += "/preview"
         lease = self.token_provider.get()
         try:
-            headers = {"Authorization": f"Bearer {lease.token}"}
-            if apply:
-                headers["Idempotency-Key"] = key
-            response = self.transport.request("POST", path, headers=headers, json_body=payload)
-            return ProjectInvitation.parse(response.payload, schema=schema, request_id=response.request_id,
-                project_id=project, site_id=None if apply else site, username=username,
-                invitee_id=invitee_id, key=key if apply else None, terms=None if apply else terms)
-        except (NetworkError, UnavailableError, ContractError) as exc:
+            with recover_interrupted_request():
+                headers = {"Authorization": f"Bearer {lease.token}"}
+                if apply:
+                    headers["Idempotency-Key"] = key
+                response = self.transport.request("POST", path, headers=headers, json_body=payload)
+                return ProjectInvitation.parse(response.payload, schema=schema, request_id=response.request_id,
+                    project_id=project, site_id=None if apply else site, username=username,
+                    invitee_id=invitee_id, key=key if apply else None, terms=None if apply else terms)
+        except (NetworkError, UnavailableError, ContractError, OperationInterrupted) as exc:
             if apply:
                 exc.message = "Invitation result is unknown; read the original request before retrying."
                 exc.recovery_command = ("projects", "invite-request", key)
@@ -607,13 +610,14 @@ class PortalClient:
         if accept:
             lease = self.token_provider.get()
             try:
-                response = self.transport.request("POST", path + "/accept",
-                    headers={"Authorization": f"Bearer {lease.token}"}, json_body={
-                        "schema_version": "collaboration.invitation-accept/v2",
-                        "compute_enabled": invitation.values["invitation"]["compute_enabled"],
-                    })
-                invitation = Invitations.detail(response.payload, invitation_id=identifier, request_id=response.request_id)
-            except (NetworkError, UnavailableError, ContractError) as exc:
+                with recover_interrupted_request():
+                    response = self.transport.request("POST", path + "/accept",
+                        headers={"Authorization": f"Bearer {lease.token}"}, json_body={
+                            "schema_version": "collaboration.invitation-accept/v2",
+                            "compute_enabled": invitation.values["invitation"]["compute_enabled"],
+                        })
+                    invitation = Invitations.detail(response.payload, invitation_id=identifier, request_id=response.request_id)
+            except (NetworkError, UnavailableError, ContractError, OperationInterrupted) as exc:
                 exc.message = "Invitation acceptance result is unknown; read this invitation before retrying."
                 exc.recovery_command = ("invitations", "show", identifier)
                 raise
@@ -696,16 +700,17 @@ class PortalClient:
             raise ConfigError("request ID must contain 8-128 characters")
         lease = self.token_provider.get()
         try:
-            response = self.transport.request(
-                "PUT", "/v1/account/cli/defaults",
-                headers={"Authorization": f"Bearer {lease.token}", "Idempotency-Key": key},
-                json_body={"account_id": target, "expected_account_id": expected},
-            )
-            return DefaultAccountChange.from_payload(
-                response.payload, account_id=target, expected_account_id=expected,
-                idempotency_key=key, request_id=response.request_id,
-            )
-        except (NetworkError, UnavailableError, ContractError) as exc:
+            with recover_interrupted_request():
+                response = self.transport.request(
+                    "PUT", "/v1/account/cli/defaults",
+                    headers={"Authorization": f"Bearer {lease.token}", "Idempotency-Key": key},
+                    json_body={"account_id": target, "expected_account_id": expected},
+                )
+                return DefaultAccountChange.from_payload(
+                    response.payload, account_id=target, expected_account_id=expected,
+                    idempotency_key=key, request_id=response.request_id,
+                )
+        except (NetworkError, UnavailableError, ContractError, OperationInterrupted) as exc:
             exc.message = "Default-account result is unknown; replay the same intent and request ID to recover its acceptance."
             exc.recovery_command = ("account", "set-default", target or "auto",
                                     "--if-current", expected or "auto", "--request-id", key)

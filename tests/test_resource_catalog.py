@@ -125,9 +125,11 @@ def test_catalog_error_emits_no_partial_data_and_rejects_cluster_before_http(tmp
 
 
 def test_catalog_does_not_accept_account_scope():
-    with pytest.raises(SystemExit) as error:
-        main(["resources", "catalog", "--scope", "org-account", "--account", "org-example"])
-    assert error.value.code == 2
+    output, errors = StringIO(), StringIO()
+    code = main(["resources", "catalog", "--scope", "org-account", "--account", "org-example"],
+                environ={}, stdout=output, stderr=errors)
+    assert code == 2 and not output.getvalue()
+    assert json.loads(errors.getvalue())["error"]["code"] == "configuration_invalid"
 
 
 @pytest.mark.parametrize(("source", "statuses", "error_type", "refreshes"), [

@@ -666,9 +666,20 @@ not alter the server strings retained in JSON or calculate a new price.
 | `6` | Authorized source temporarily unavailable |
 | `7` | Server/client contract invalid |
 | `8` | Network or timeout failure |
+| `130` | Command interrupted |
 
 In JSON mode, errors are emitted as a small JSON object on stderr. In table
-mode they are emitted as one plain diagnostic line.
+mode they are emitted as one plain diagnostic line. Invalid command arguments
+use this same envelope and include the command's help action. Diagnostics name
+registered options and expected values without echoing the supplied argument.
+
+An interrupt while a management write is in flight leaves its outcome unknown.
+The error retains the original request's recovery command and exit code 130.
+Invitations and member changes use their existing readback. A default-account
+change reuses the exact intent and idempotency key. No write is retried
+automatically. Interrupts during prerequisite reads or credential acquisition do
+not claim that a business write was sent; credential rotation keeps its existing
+commit-before-exit behavior.
 
 Errors with a known recovery action additionally expose `error.recovery.argv`,
 an argument array beginning with `sai`. It uses the same connection-context

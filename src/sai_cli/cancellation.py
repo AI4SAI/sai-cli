@@ -1,7 +1,18 @@
-"""Finish an in-flight credential exchange before honoring terminal cancellation."""
+"""Preserve credential commits and recovery after terminal cancellation."""
 from contextlib import contextmanager
 import signal
 import threading
+
+from .errors import OperationInterrupted
+
+
+@contextmanager
+def recover_interrupted_request():
+    """Keep an interrupted business request on its existing error-recovery path."""
+    try:
+        yield
+    except KeyboardInterrupt as exc:
+        raise OperationInterrupted() from exc
 
 
 def refresh_cancel_grace(timeout_seconds: float) -> float:
