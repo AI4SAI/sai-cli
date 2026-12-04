@@ -26,7 +26,8 @@ cc -O2 -Wall -Wextra -Werror -fPIE -pie -I /path/to/include \
 The shared runtime builder's `--slurm-include-dir` option compiles and includes
 the reader in `libexec/<architecture>`, its source and this notice. The CLI uses
 its architecture's companion when `squeue --version` identifies the matching
-Slurm 26.05 client. Other installations use `squeue --json`. A companion failure
+Slurm 26.05 client. Explicit `SLURM_CLUSTERS` selection is handled by `squeue`,
+which owns native cluster discovery. Other installations use `squeue --json`. A companion failure
 returns an error without retrying a different data source.
 
 SAI source in this directory is Apache-2.0, as specified by the repository

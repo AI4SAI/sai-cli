@@ -177,7 +177,7 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
         expected_cluster, accounts = account_tree(account_root, environ=native_env, timeout=timeout)
         filters["accounts"] = ",".join(accounts)
     helper = Path(__file__).resolve().parents[2] / "libexec" / platform.machine() / "sai-slurm-jobs"
-    library_reader = helper.is_file()
+    library_reader = helper.is_file() and not native_env.get("SLURM_CLUSTERS")
     if library_reader:
         version = read_native_output(["squeue", "--version"], environ=native_env,
                                      timeout=timeout, max_output_bytes=1024)

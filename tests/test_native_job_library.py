@@ -88,3 +88,9 @@ def test_other_architectures_use_the_installed_client(native_library, monkeypatc
     code, output, errors = invoke(native_library, "jobs", "local")
     assert code == 0 and not errors
     assert json.loads(output)["source"] == "squeue"
+
+
+def test_explicit_native_cluster_selection_stays_with_squeue(native_library):
+    code, output, errors = invoke({**native_library, "SLURM_CLUSTERS": "cluster-b"}, "jobs", "local")
+    assert code == 0 and not errors
+    assert json.loads(output)["source"] == "squeue"
