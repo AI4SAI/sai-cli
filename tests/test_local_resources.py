@@ -94,7 +94,7 @@ def test_exact_node_uses_published_hardware_without_a_job(native_client, tmp_pat
     generation.write_text(json.dumps(state))
     command = tmp_path / 'scontrol'
     command.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
-                       "assert sys.argv[1:] == ['--local', 'show', 'node', 'node-a', '--json']\n"
+                       "assert sys.argv[1:] == ['--local', '--json', 'show', 'node', 'node-a']\n"
                        f'print(Path({str(generation)!r}).read_text())\n')
     command.chmod(0o755)
     args = ('--node', 'node-a', '--with-interconnect')

@@ -38,21 +38,20 @@ def read_local_job_topology(args: argparse.Namespace, *, environ: Mapping[str, s
         raise ConfigError("--job-id cannot be combined with queue filters")
     env = native_environment(environ, filter_prefix="SQUEUE_")
     env = {key: value for key, value in env.items() if not key.startswith("SINFO_")}
-    payload = read_native_json(["scontrol", "--local", "show", "job", job_id, "--json"], environ=env, timeout=timeout)
+    payload = read_native_json(["scontrol", "--local", "--json", "show", "job", job_id], environ=env, timeout=timeout)
     cluster, warnings = native_header(payload)
     observed = datetime.now(timezone.utc).replace(microsecond=0)
     if not isinstance(payload.get("jobs"), list):
         raise invalid_native()
     if not payload["jobs"]:
         # scontrol can serialize a failed job RPC as an error-free empty list.
-        ping = read_native_json(["scontrol", "--local", "--json", "ping"], environ=env, timeout=timeout)
-        ping_cluster, _ = native_header(ping)
-        controllers = ping.get("pings")
-        if (ping_cluster != cluster or not isinstance(controllers, list) or not controllers
-                or any(not isinstance(row, dict) or type(row.get("responding")) is not bool for row in controllers)):
+        states = read_native_json(["squeue", "--local", "--only-job-state", "--json", "--jobs=" + job_id],
+                                  environ=env, timeout=timeout)
+        state_cluster, _ = native_header(states)
+        if state_cluster != cluster or not isinstance(states.get("jobs"), list):
             raise invalid_native()
-        if not any(row["responding"] for row in controllers):
-            raise UnavailableError("The Slurm controller is unreachable.", code="native_query_failed")
+        if states["jobs"]:
+            raise UnavailableError("Slurm did not return job details.", code="native_response_incomplete")
     if any(not isinstance(raw, dict) for raw in payload["jobs"]):
         raise invalid_native()
     selected = [chosen for raw in payload["jobs"] if (chosen := select_job_visibility_item(raw, job_id)) is not None]
@@ -97,6 +96,6 @@ def local_interconnect(nodes, *, cluster: str, env: Mapping[str, str], timeout: 
     try:
         return join_interconnect({"nodes": nodes}, cluster=cluster,
             read_node_state=lambda names: read_native_json(
-                ["scontrol", "--local", "show", "node", ",".join(names), "--json"], environ=env, timeout=timeout))
+                ["scontrol", "--local", "--json", "show", "node", ",".join(names)], environ=env, timeout=timeout))
     except (ValueError, KeyError, TypeError) as exc:
         raise invalid_native() from exc
