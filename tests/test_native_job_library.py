@@ -13,29 +13,39 @@ from test_local_jobs import invoke
 def compiled_reader(tmp_path_factory):
     include = os.environ.get("SAI_TEST_SLURM_INCLUDE_DIR")
     if not include:
-        pytest.skip("site reader qualification requires Slurm 26.05 development headers")
+        pytest.skip("site reader qualification requires matching Slurm headers and library")
     root = tmp_path_factory.mktemp("native-jobs")
-    helper = root / "libexec" / platform.machine() / "sai-slurm-jobs"
-    helper.parent.mkdir(parents=True)
+    helper = root / "sai-slurm-jobs"
     source = Path(__file__).with_name("native_jobs_fixture.c")
+    libdir = os.environ.get("SAI_TEST_SLURM_LIBRARY_DIR")
+    library = str(Path(libdir) / "libslurm.so") if libdir else "-lslurm"
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", include,
-                    str(source), "-lslurm", "-o", str(helper)], check=True)
-    return root
+                    str(source), library, "-o", str(helper)], check=True)
+    header = json.loads(subprocess.check_output([str(helper), "--version"]))["slurm_header_version"]
+    series = f"{header >> 16}.{(header >> 8) & 0xff:02d}"
+    directory = root / "libexec" / platform.machine() / series
+    directory.mkdir(parents=True)
+    helper.rename(directory / helper.name)
+    return root, f"{series}.{header & 0xff}-1"
 
 
 @pytest.fixture
 def native_library(compiled_reader, monkeypatch, tmp_path):
-    monkeypatch.setattr("sai_cli.local_jobs.__file__", str(compiled_reader / "site-packages/sai_cli/local_jobs.py"))
+    root, version = compiled_reader
+    monkeypatch.setattr("sai_cli.local_jobs.__file__", str(root / "site-packages/sai_cli/local_jobs.py"))
     command = tmp_path / "squeue"
     command.write_text('''#!/bin/sh
 if [ "$1" = --version ]; then
-    printf 'slurm %s\\n' "${NATIVE_FIXTURE_VERSION:-26.05.1}"
+    printf 'slurm %s\\n' "$NATIVE_FIXTURE_VERSION"
 else
     printf '%s\\n' '{"meta":{"slurm":{"cluster":"cluster-a"}},"warnings":[],"errors":[],"jobs":[]}'
 fi
 ''')
     command.chmod(0o755)
-    return {"PATH": str(tmp_path), "SLURM_CONF": "unused-fixture-config"}
+    env = {"PATH": str(tmp_path), "SLURM_CONF": "unused-fixture-config", "NATIVE_FIXTURE_VERSION": version}
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    return env
 
 
 def test_compiled_queue_preserves_resources_arrays_flags_and_text(native_library):
@@ -78,7 +88,8 @@ def test_compiled_reader_empty_error_and_table_entry(native_library):
 
 
 def test_other_slurm_versions_use_the_installed_client(native_library):
-    code, output, errors = invoke({**native_library, "NATIVE_FIXTURE_VERSION": "26.11.0"}, "jobs", "local")
+    other = "25.11.0" if native_library["NATIVE_FIXTURE_VERSION"].startswith("26.") else "26.11.0"
+    code, output, errors = invoke({**native_library, "NATIVE_FIXTURE_VERSION": other}, "jobs", "local")
     assert code == 0 and not errors
     assert json.loads(output)["source"] == "squeue"
 

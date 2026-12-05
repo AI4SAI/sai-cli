@@ -25,8 +25,8 @@ from test_local_quota import native_quota
 def test_job_chooser_discovers_other_native_accounts_and_keeps_selected_scope(tree_client):
     env, path, payload = tree_client
     user = pwd.getpwuid(os.geteuid()).pw_name
-    env['TREE_ROWS'] = (f'cluster-a|research|{user}|/research/0-{user}/\n'
-                        f'cluster-a|project-a|{user}|/research/project-a/0-{user}/\n')
+    env['TREE_ROWS'] = (f'cluster-a|research|{user}||/research/0-{user}/\n'
+                        f'cluster-a|project-a|{user}||/research/project-a/0-{user}/\n')
     payload['jobs'] = payload['jobs'][:1]
     path.write_text(json.dumps(payload))
     async def run():

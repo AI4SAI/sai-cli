@@ -19,10 +19,10 @@ from .native_values import (invalid_native, local_options, native_environment,
 
 _BLOCKED = {"DOWN", "DRAIN", "DRAINED", "DRAINING", "FAIL", "FAILING", "MAINTENANCE",
             "NOT_RESPONDING", "NO_RESPOND", "POWER_DOWN", "POWERED_DOWN", "POWERING_DOWN",
-            "POWERING_UP", "FUTURE", "INVALID_REG", "UNKNOWN"}
+            "POWERING_UP", "FUTURE", "INVALID_REG", "UNKNOWN", "BLOCKED", "COMPLETING"}
 _NOT_REPORTING = {"DOWN", "NOT_RESPONDING", "NO_RESPOND", "POWER_DOWN", "POWERED_DOWN",
                   "POWERING_DOWN", "POWERING_UP", "FUTURE", "UNKNOWN"}
-_BASE_UP = {"IDLE", "MIXED", "ALLOCATED", "COMPLETING"}
+_BASE_UP = {"IDLE", "MIXED", "ALLOCATED"}
 
 
 def _object(value: object) -> dict[str, Any]:
@@ -104,6 +104,9 @@ def _node(entry: dict[str, Any]) -> dict[str, Any]:
         load, free_mem = None, None
     elif load in {2**32 - 1, 2**32 - 2}:
         load = None
+    if ready is True and "DEGRADED" in states:
+        # sinfo reports the partial drain, but not which resources were drained.
+        ready = None
     return {
         "name": names[0], "states": states, "kind": gpu_kind, "node_ready": ready,
         "cpu_topology": node_dimensions(entry),

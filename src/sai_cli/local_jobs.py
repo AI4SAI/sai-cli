@@ -40,10 +40,13 @@ def _timestamp(value: int | None) -> str | None:
 def _memory(job: dict[str, Any]) -> str | None:
     per_tres = _text(job.get("memory_per_tres"))
     if per_tres:
-        gpu = re.fullmatch(r"gpu:(?:[^:]+:)?(\d+)", per_tres)
+        gpu = re.fullmatch(r"(?:gres/)?gpu:(?:[^:,]+:)?(\d+)", per_tres)
         return _memory_unit(int(gpu[1]), "GPU") if gpu else f"{per_tres} MiB/TRES"
     for key, unit in (("memory_per_cpu", "CPU"), ("memory_per_node", "node")):
         amount = _number(job.get(key))
+        # Slurm strips MEM_PER_CPU before serializing NO_VAL64 and INFINITE64.
+        if key == "memory_per_cpu" and amount in (2**63 - 2, 2**63 - 1):
+            continue
         if amount is not None:
             return _memory_unit(amount, unit)
     return None
@@ -74,7 +77,7 @@ def _item(job: object, *, observed: int) -> JobItem:
     waited = None
     if state == "PD":
         started = None  # A pending job's start_time is a forecast, not execution.
-        if submitted is not None and submitted <= observed:
+        if submitted and submitted <= observed:
             waited = observed - submitted
     elif state in {"R", "S", "CG", "CD", "F", "CA"} and started:
         suspended = _number(job.get("suspend_time"))
@@ -176,13 +179,17 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
         from .native_account_tree import account_tree
         expected_cluster, accounts = account_tree(account_root, environ=native_env, timeout=timeout)
         filters["accounts"] = ",".join(accounts)
-    helper = Path(__file__).resolve().parents[2] / "libexec" / platform.machine() / "sai-slurm-jobs"
-    library_reader = helper.is_file() and not native_env.get("SLURM_CLUSTERS")
-    if library_reader:
+    reader_root = Path(__file__).resolve().parents[2] / "libexec" / platform.machine()
+    helper = None
+    if not native_env.get("SLURM_CLUSTERS") and reader_root.is_dir():
         version = read_native_output(["squeue", "--version"], environ=native_env,
                                      timeout=timeout, max_output_bytes=1024)
-        library_reader = re.fullmatch(rb"slurm 26\.05\.[^\s]+\n?", version) is not None
-    argv = [str(helper) if library_reader else "squeue", "--json", "--local"]
+        release = re.fullmatch(rb"slurm ([0-9]{2}\.[0-9]{2})\.[0-9]+(?:[-+~][A-Za-z0-9.+~_-]+)?\n?", version)
+        if release:
+            candidate = reader_root / release[1].decode("ascii") / "sai-slurm-jobs"
+            if candidate.is_file():
+                helper = candidate
+    argv = [str(helper) if helper else "squeue", "--json", "--local"]
     options = {"users": "user", "accounts": "account", "partition": "partition", "qos": "qos", "states": "states"}
     argv.extend(f"--{options[key]}={value}" for key, value in filters.items() if value is not None)
     entries: list[tuple[JobItem, object]] = []
@@ -193,7 +200,7 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
         nonlocal observed_at
         if observed_at is None:
             observed_at = datetime.now(timezone.utc).replace(microsecond=0)
-        if library_reader:
+        if helper:
             import pwd
             uid = _number(raw.get("user_id")) if isinstance(raw, dict) else None
             if uid is None:
@@ -229,7 +236,7 @@ def read_local_jobs(args: argparse.Namespace, *, environ: Mapping[str, str], std
     return LocalJobs(cluster=cluster, actor=actor, uid=os.geteuid(), filters=filters,
                      observed_at=observed_at.isoformat().replace("+00:00", "Z"), items=items,
                      has_more=has_more, warning_count=warning_count,
-                     source="libslurm" if library_reader else "squeue")
+                     source="libslurm" if helper else "squeue")
 
 
 def render_local_jobs(result: LocalJobs) -> str:

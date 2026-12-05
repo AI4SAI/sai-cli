@@ -94,7 +94,7 @@ def test_exact_node_uses_published_hardware_without_a_job(native_client, tmp_pat
     generation.write_text(json.dumps(state))
     command = tmp_path / 'scontrol'
     command.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
-                       "assert sys.argv[1:] == ['--local', 'show', 'node', 'node-a', '--json']\n"
+                       "assert sys.argv[1:] == ['--local', '--json', 'show', 'node', 'node-a']\n"
                        f'print(Path({str(generation)!r}).read_text())\n')
     command.chmod(0o755)
     args = ('--node', 'node-a', '--with-interconnect')
@@ -161,6 +161,29 @@ def test_same_node_in_two_partitions_is_counted_once_globally(native_client):
     assert down['summary']['gpu']['free_on_ready_nodes'] == 0
     assert down['summary']['gpu']['blocked_unallocated'] == 2
     assert value['summary']['gpu']['free_on_ready_nodes'] == 2
+
+
+@pytest.mark.parametrize('flags,free', [
+    (['COMPLETING'], 0),
+    (['BLOCKED'], 0),
+    (['DEGRADED'], None),
+    (['DEGRADED', 'DRAIN'], 0),
+])
+def test_unavailable_capacity_preserves_allocations_and_node_reports(native_client, flags, free):
+    _, path, payload = native_client
+    row = node()
+    row['node']['state'] = ['MIXED', *flags]
+    payload['sinfo'] = [row]
+    path.write_text(json.dumps(payload))
+
+    value = result(native_client)
+    observation, = value['nodes']
+    assert observation['gpu']['unallocated_units'] == 2
+    assert observation['reported']['free_memory_mib'] == 30000
+    for summary in (value['summary'], value['partitions'][0]['summary']):
+        assert summary['gpu']['allocated'] == 2
+        for family in ('gpu', 'cpu', 'memory'):
+            assert summary[family]['free_on_ready_nodes'] == free
 
 
 @pytest.mark.parametrize('field', ['gpu', 'cpu', 'memory', 'state'])

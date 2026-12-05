@@ -14,8 +14,9 @@ from test_native_account_tree import tree_client
 def test_current_uid_accounts_use_shared_bounded_associations_without_portal(tree_client, monkeypatch, prefix):
     env, _, _ = tree_client
     user = pwd.getpwuid(os.geteuid()).pw_name
-    env['TREE_ROWS'] = (f'cluster-a|research|{user}|/research/0-{user}/\n'
-                        f'cluster-a|project-a|{user}|/research/project-a/0-{user}/\n') * 2
+    env['TREE_ROWS'] = (f'cluster-a|research|{user}||/research/0-{user}/\n'
+                        f'cluster-a|research|{user}|batch|/research/0-{user}/batch/\n'
+                        f'cluster-a|project-a|{user}|batch|/research/project-a/0-{user}/batch/\n')
     monkeypatch.setattr('sai_cli.config.resolve_settings', lambda *a: pytest.fail('Portal initialized'))
     words = ['--timeout', '2', 'account', 'local'] if prefix else ['account', 'local', '--timeout', '2']
     code, raw, error = invoke(env, *words)
@@ -27,7 +28,7 @@ def test_current_uid_accounts_use_shared_bounded_associations_without_portal(tre
     calls = [json.loads(line) for line in Path(env['TREE_CALLS']).read_text().splitlines()]
     assert len(calls) == 2 and not any(call['unexpected_env'] for call in calls)
     assert calls[1]['argv'] == ['-nP','show','assoc','where','cluster=cluster-a',f'user={user}',
-                               'format=Cluster,Account,User,Lineage']
+                               'format=Cluster,Account,User,Partition,Lineage']
     assert not Path(env['NATIVE_CALL']).exists()
 
 
@@ -35,10 +36,10 @@ def test_current_uid_accounts_use_shared_bounded_associations_without_portal(tre
 def test_invalid_or_out_of_scope_discovery_is_not_a_partial_choice_list(tree_client, kind):
     env, _, _ = tree_client
     user = pwd.getpwuid(os.geteuid()).pw_name
-    row = f'cluster-a|research|{user}|/research/0-{user}/\n'
+    row = f'cluster-a|research|{user}||/research/0-{user}/\n'
     env['TREE_ROWS'] = row
     if kind == 'user':
-        env['TREE_ROWS'] += 'cluster-a|private-example|another|/private-example/0-another/\n'
+        env['TREE_ROWS'] += 'cluster-a|private-example|another||/private-example/0-another/\n'
     elif kind == 'cluster':
         env['TREE_ROWS'] += row.replace('cluster-a', 'cluster-b')
     elif kind == 'inconsistent':

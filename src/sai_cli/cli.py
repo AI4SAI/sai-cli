@@ -320,6 +320,7 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     _operation(local_parser, source="native", site=False, executables=(),
                requirements=({"when": "listing jobs without --job-id", "executables": ["squeue"]},
                              {"when": "--job-id", "executables": ["scontrol"]},
+                             {"when": "--job-id returns an empty job response", "executables": ["squeue"]},
                              {"when": "--job-id has allocated nodes", "executables": ["sinfo"]},
                              {"when": "--with-interconnect or --details", "parameters": ["job_id"]},
                              {"when": "--with-subaccounts", "executables": ["scontrol", "sacctmgr"], "parameters": ["accounts"]}),

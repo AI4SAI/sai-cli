@@ -9,7 +9,7 @@ import re
 from typing import Mapping, TextIO
 
 from sai_native_slurm import normalize_job_allocation, bind_job_topology, node_topology_command, select_job_visibility_item
-from .errors import ConfigError, NotFoundError
+from .errors import ConfigError, NotFoundError, UnavailableError
 from .local_jobs import _item, _account_context
 from .native_process import read_native_json, read_native_output
 from .native_values import local_options, native_environment, native_header, native_user, invalid_native
@@ -28,23 +28,37 @@ def read_local_job_topology(args: argparse.Namespace, *, environ: Mapping[str, s
     job_id = args.job_id
     if not isinstance(job_id, str) or re.fullmatch(r"[0-9]{1,20}(?:_[0-9]{1,20})?", job_id) is None:
         raise ConfigError("--job-id requires one numeric job ID or array task ID")
+    numbers = [int(part) for part in job_id.split("_")]
+    # A zero job ID asks scontrol for the whole queue. NO_VAL and INFINITE are reserved.
+    if numbers[0] == 0 or any(number >= 0xfffffffe for number in numbers):
+        raise ConfigError("--job-id is outside Slurm's numeric ID range")
+    job_id = "_".join(str(number) for number in numbers)
     if any(getattr(args, key, None) not in (None, False) for key in
            ("accounts", "users", "partition", "qos", "states", "with_subaccounts", "limit")):
         raise ConfigError("--job-id cannot be combined with queue filters")
     env = native_environment(environ, filter_prefix="SQUEUE_")
     env = {key: value for key, value in env.items() if not key.startswith("SINFO_")}
-    payload = read_native_json(["scontrol", "--local", "show", "job", job_id, "--json"], environ=env, timeout=timeout)
+    payload = read_native_json(["scontrol", "--local", "--json", "show", "job", job_id], environ=env, timeout=timeout)
     cluster, warnings = native_header(payload)
     observed = datetime.now(timezone.utc).replace(microsecond=0)
     if not isinstance(payload.get("jobs"), list):
         raise invalid_native()
+    if not payload["jobs"]:
+        # scontrol can serialize a failed job RPC as an error-free empty list.
+        states = read_native_json(["squeue", "--local", "--only-job-state", "--json", "--jobs=" + job_id],
+                                  environ=env, timeout=timeout)
+        state_cluster, _ = native_header(states)
+        if state_cluster != cluster or not isinstance(states.get("jobs"), list):
+            raise invalid_native()
+        if states["jobs"]:
+            raise UnavailableError("Slurm did not return job details.", code="native_response_incomplete")
     if any(not isinstance(raw, dict) for raw in payload["jobs"]):
         raise invalid_native()
     selected = [chosen for raw in payload["jobs"] if (chosen := select_job_visibility_item(raw, job_id)) is not None]
     jobs = [(raw, _item(raw, observed=int(observed.timestamp()))) for raw in selected]
     jobs = [(raw, job) for raw, job in jobs if job.canonical_id == job_id]
     if not jobs:
-        raise NotFoundError("The job is absent from the native queue.")
+        raise NotFoundError("Slurm returned no visible record for this job.")
     if len(jobs) != 1:
         raise invalid_native()
     raw, job = jobs[0]
@@ -82,6 +96,6 @@ def local_interconnect(nodes, *, cluster: str, env: Mapping[str, str], timeout: 
     try:
         return join_interconnect({"nodes": nodes}, cluster=cluster,
             read_node_state=lambda names: read_native_json(
-                ["scontrol", "--local", "show", "node", ",".join(names), "--json"], environ=env, timeout=timeout))
+                ["scontrol", "--local", "--json", "show", "node", ",".join(names)], environ=env, timeout=timeout))
     except (ValueError, KeyError, TypeError) as exc:
         raise invalid_native() from exc

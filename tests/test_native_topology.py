@@ -91,10 +91,28 @@ def test_pending_array_zero_and_native_failure_do_not_invent_allocations(topolog
     assert invoke(env,'jobs','local','--job-id','40_8')[0]==5
 
 
-def test_empty_exact_selector_never_falls_back_to_the_queue(topology_client):
+@pytest.mark.parametrize('selector', ['', '0', '4294967296', '40_4294967294'])
+def test_invalid_exact_selector_never_falls_back_to_the_queue(topology_client, selector):
     env,_,_=topology_client
-    assert invoke(env,'jobs','local','--job-id','')[0]==2
+    assert invoke(env,'jobs','local','--job-id',selector)[0]==2
     assert not Path(env['TOPOLOGY_CALLS']).exists() and not Path(env['NATIVE_CALL']).exists()
+
+
+@pytest.mark.parametrize('state_rows,expected', [
+    (None, 'native_query_failed'), ([], 'not_found'), ([{'job_id': 42}], 'native_response_incomplete'),
+])
+def test_empty_job_response_confirms_only_the_requested_id(topology_client, state_rows, expected):
+    env, path, payload = topology_client
+    payload['jobs'] = []
+    path.write_text(json.dumps(payload))
+    (path.parent / 'squeue').write_text(
+        f'#!{sys.executable}\nimport sys\n'
+        'assert sys.argv[1:] == ["--local", "--only-job-state", "--json", "--jobs=42"]\n'
+        f'print({json.dumps({**payload, "jobs": state_rows})!r})\n'
+        f'sys.exit({int(state_rows is None)})\n')
+    code, output, error = invoke(env, 'jobs', 'local', '--job-id', '42')
+    assert code in (5, 6) and not output
+    assert json.loads(error)['error']['code'] == expected
 
 
 @pytest.mark.parametrize('width',[40,80])

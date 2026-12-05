@@ -28,6 +28,9 @@ def native_text(value: object, *, required: bool = False) -> str | None:
 
 
 def native_number(value: object) -> int | None:
+    # Slurm's complex data parser emits this sentinel in place of the envelope.
+    if value == "Infinity":
+        return None
     if isinstance(value, dict):
         if type(value.get("set")) is not bool or type(value.get("infinite")) is not bool:
             raise invalid_native()

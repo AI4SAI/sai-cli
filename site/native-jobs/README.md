@@ -11,9 +11,10 @@ User names resolve once per distinct UID. Account context continues through the
 existing association reader. Exact job allocation uses the installed native
 commands independently.
 
-Build against the site's unmodified Slurm 26.05 headers and `libslurm.so.45`.
-The executable checks the library API before reading records. A Slurm major
-upgrade requires rebuilding and qualifying this reader. Its three state-name
+Build against the site's unmodified Slurm headers and matching client library:
+25.11 uses `libslurm.so.44`, 26.05 uses `.45`, and 26.11 uses `.46`.
+The executable checks the library ABI before reading records. Changing to
+another release series requires rebuilding this reader. Its three state-name
 functions are exported Slurm library symbols also used by native commands.
 They have the same version boundary as the linked library.
 
@@ -24,9 +25,11 @@ cc -O2 -Wall -Wextra -Werror -fPIE -pie -I /path/to/include \
 ```
 
 The shared runtime builder's `--slurm-include-dir` option compiles and includes
-the reader in `libexec/<architecture>`, its source and this notice. The CLI uses
-its architecture's companion when `squeue --version` identifies the matching
-Slurm 26.05 client. Explicit `SLURM_CLUSTERS` selection is handled by `squeue`,
+the reader in `libexec/<architecture>/<YY.MM>`, alongside its source and notice
+in `share/native-jobs`. For a separate Slurm installation, pass its library
+directory with `--slurm-library-dir`. The CLI uses its architecture's companion
+when `squeue --version` identifies the matching release series.
+Explicit `SLURM_CLUSTERS` selection is handled by `squeue`,
 which owns native cluster discovery. Other installations use `squeue --json`. A companion failure
 returns an error without retrying a different data source.
 

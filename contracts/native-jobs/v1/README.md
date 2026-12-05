@@ -40,8 +40,10 @@ or Unix group.
 
 Expansion reads local cluster metadata with `scontrol --json ping`, then uses
 `sacctmgr show assoc WithSubAccounts` for that cluster and root. The caller's
-native visibility applies. Lineage validates whole ancestor components; name
-prefixes and Portal membership are not used. Missing/incomplete hierarchy fails
+native visibility applies. The cluster's root account has lineage `/`, so its
+subtree uses the visible associations in that cluster. Only exact account
+ancestors count in each lineage. A user or partition suffix cannot select a
+sibling account. Missing/incomplete hierarchy fails
 rather than falling back to a root-only or unfiltered queue. One subsequent
 native queue query reads the resolved accounts. Its cluster
 and returned job accounts must match that scope. Association output is bounded

@@ -11,11 +11,17 @@
 #include <string.h>
 #include <strings.h>
 
-#if (SLURM_VERSION_NUMBER >> 8) != (SLURM_VERSION_NUM(26, 5, 0) >> 8)
-#error "Build with the site's Slurm 26.05 development headers"
+/* API_CURRENT in each supported upstream release's META. */
+#define SLURM_SERIES (SLURM_VERSION_NUMBER >> 8)
+#if SLURM_SERIES == (SLURM_VERSION_NUM(25, 11, 0) >> 8)
+#define EXPECTED_SLURM_API_MAJOR 44
+#elif SLURM_SERIES == (SLURM_VERSION_NUM(26, 5, 0) >> 8)
+#define EXPECTED_SLURM_API_MAJOR 45
+#elif SLURM_SERIES == (SLURM_VERSION_NUM(26, 11, 0) >> 8)
+#define EXPECTED_SLURM_API_MAJOR 46
+#else
+#error "Build with Slurm 25.11, 26.05 or 26.11 headers and the corresponding client library"
 #endif
-
-#define SUPPORTED_SLURM_API_MAJOR 45
 
 /* Exported by the same Slurm client library used by squeue. */
 extern char *slurm_job_state_string(uint32_t state);
@@ -211,10 +217,15 @@ static void print_job(const job_info_t *job)
 
 int main(int argc, char **argv)
 {
+    long api_version = slurm_api_version();
+    if ((api_version >> 16) != EXPECTED_SLURM_API_MAJOR) {
+        fputs("Slurm client library ABI does not match the build headers\n", stderr);
+        return 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         printf("{\"slurm_header_version\":%u,\"slurm_library_api\":%ld}\n",
-               SLURM_VERSION_NUMBER, slurm_api_version());
-        return (slurm_api_version() >> 16) == SUPPORTED_SLURM_API_MAJOR ? 0 : 1;
+               SLURM_VERSION_NUMBER, api_version);
+        return 0;
     }
     struct selections filter = {0};
     static const struct option options[] = {
@@ -223,10 +234,6 @@ int main(int argc, char **argv)
         {"partition", required_argument, NULL, 'p'}, {"qos", required_argument, NULL, 'q'},
         {"states", required_argument, NULL, 't'}, {NULL, 0, NULL, 0}
     };
-    if ((slurm_api_version() >> 16) != SUPPORTED_SLURM_API_MAJOR) {
-        fputs("unsupported Slurm client API\n", stderr);
-        return 1;
-    }
     int option;
     while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
         switch (option) {
@@ -285,8 +292,13 @@ int main(int argc, char **argv)
         print_job(&jobs->job_array[i]);
     }
     fputs("]}\n", stdout);
-    if (config)
+    if (config) {
+#if SLURM_SERIES == (SLURM_VERSION_NUM(25, 11, 0) >> 8)
+        slurm_free_ctl_conf(config);
+#else
         slurm_free_conf(config);
+#endif
+    }
     slurm_free_job_info_msg(jobs);
     slurm_fini();
     free(filter.users);

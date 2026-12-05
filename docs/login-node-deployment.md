@@ -35,11 +35,12 @@ It is not a new per-command mount. Each node supplies Python 3.11 or later.
 .venv/bin/python scripts/build_login_node_deb.py --output-dir dist/deb
 ```
 
-To include the Slurm 26.05 queue reader, pass `--slurm-include-dir /path/to/include`
+To include the queue reader for Slurm 25.11, 26.05 or 26.11, pass `--slurm-include-dir /path/to/include`
 on a build host with the site's unmodified development headers and client
-library. This compiles one architecture-matched executable within the shared
-runtime, with its source and notices. A Slurm major upgrade requires a matching
-reader build. Other architectures and Slurm versions use their installed `squeue`.
+library. Add `--slurm-library-dir /path/to/lib` to select a library outside
+the system linker path. The shared release name and helper path identify the
+Slurm release series and architecture. Other architectures and versions use
+their installed `squeue`.
 
 For the optional formatted login panel, add `--with-tui`. The publisher
 bundles the hash-pinned pure-Python wheels from `packaging/login-node/tui-requirements.txt`

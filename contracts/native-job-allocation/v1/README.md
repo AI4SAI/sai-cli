@@ -14,9 +14,12 @@ transitional evidence remains `unavailable`. No file paths, environment or
 native diagnostic text leave the reader.
 
 An allocated observation performs three bounded native reads: one exact
-`scontrol --local show job ID --json`, the existing native hostlist expansion,
+`scontrol --local --json show job ID`, the existing native hostlist expansion,
 and one `sinfo --json --local --Node --nodes=...` restricted to those verified
-nodes. An unallocated job needs only its job observation. There is no per-node
+nodes. An unallocated job needs only its job observation. If `scontrol` returns
+an empty job list, the reader confirms it with `squeue --only-job-state` for
+the same ID. A failed state query or a state without job details is reported
+as unavailable. There is no per-node
 SSH, historical query, collector or privilege change.
 
 For pending `AssocGrpJobsLimit`, one optional native association JSON read may add

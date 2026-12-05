@@ -1,7 +1,7 @@
 # Sourced by the shared interactive login profile; native Slurm owns the default.
 _sai_default_context() {
     local username config key equal value extra cluster='' rows
-    local row_cluster account row_user lineage parent candidate selected='' selected_account='' home_root=/home
+    local row_cluster account row_user partition lineage suffix parent candidate selected='' selected_account='' home_root=/home
     local token='^[a-z][a-z0-9_-]{0,63}$'
 
     username=$(id -un) || return 1
@@ -16,13 +16,15 @@ _sai_default_context() {
 
     rows=$(timeout 2s sacctmgr -nP show assoc OnlyDefaults \
         where "user=$username" "cluster=$cluster" \
-        format=Cluster,Account,User,Lineage 2>/dev/null) || return 1
+        format=Cluster,Account,User,Partition,Lineage 2>/dev/null) || return 1
     [[ -n $rows && ${#rows} -le 32768 ]] || return 1
-    while IFS='|' read -r row_cluster account row_user lineage extra; do
+    while IFS='|' read -r row_cluster account row_user partition lineage extra; do
         [[ $row_cluster == "$cluster" && $row_user == "$username" \
             && $account =~ $token && -z $extra ]] || return 1
-        [[ $lineage == */0-"$username"/ ]] || return 1
-        lineage=${lineage%/0-"$username"/}
+        [[ $partition != */* ]] || return 1
+        suffix=/0-$username/${partition:+$partition/}
+        [[ $lineage == *"$suffix" ]] || return 1
+        lineage=${lineage%"$suffix"}
         case $account in
             private-"$username")
                 [[ $lineage == /"$account" ]] || return 1
