@@ -6,6 +6,7 @@
 #define slurm_load_job_user fixture_load_user
 #define slurm_free_job_info_msg fixture_free_jobs
 #define slurm_load_ctl_conf fixture_load_config
+#define slurm_free_ctl_conf fixture_free_config
 #define slurm_free_conf fixture_free_config
 #include "../site/native-jobs/sai-slurm-jobs.c"
 #undef main

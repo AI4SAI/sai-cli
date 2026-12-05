@@ -67,7 +67,12 @@ reservation, QOS, account permission, topology or co-resource constraint, and
 does not promise a job can start. Down/draining/inactive capacity is separate
 from allocated capacity; it is never turned into a utilization percentage.
 Unknown quantities/states remain null; they do not become free resources or zero
-measurements. Malformed native responses fail with a bounded diagnostic.
+measurements. Completing and topology-blocked nodes contribute no available
+capacity. Slurm 26.11 can also drain individual resources on a `DEGRADED`
+node. Per-node `sinfo` does not identify the drained quantities, so positive
+remaining capacity on an otherwise ready node has unknown availability. The
+configured and allocated counts and node-reported measurements remain visible.
+Malformed native responses fail with a bounded diagnostic.
 
 ## Machine and human output
 

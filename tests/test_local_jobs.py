@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import platform
 import pwd
 import sys
 
@@ -42,6 +43,9 @@ def native_client(tmp_path, native_job):
     binary.write_text(f"#!{sys.executable}\n" + '''
 import json, os, sys, time
 from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print(os.environ["NATIVE_SQUEUE_VERSION"])
+    raise SystemExit()
 Path(os.environ["NATIVE_CALL"]).write_text(json.dumps({
     "argv": sys.argv[1:], "uid": os.geteuid(), "stdin_eof": sys.stdin.read() == "",
     "sai_token_present": "SAI_TOKEN" in os.environ,
@@ -107,6 +111,54 @@ def test_local_read_has_no_http_config_or_auth_dependency(native_client, monkeyp
     assert not call["sai_token_present"] and not call["squeue_users_present"]
     assert call["slurm_conf"] == "native-slurm.conf"
     assert "private" not in output and "environment" not in output
+
+
+def test_native_gpu_memory_and_unlimited_priority(native_client):
+    env, path, payload = native_client
+    requested, defaulted = payload["jobs"][0], deepcopy(payload["jobs"][0])
+    requested.update(memory_per_tres="gres/gpu:4096", priority="Infinity")
+    defaulted.update(job_id=43, memory_per_tres="gpu:8192", priority=number(0, infinite=True))
+    payload["jobs"].append(defaulted)
+    path.write_text(json.dumps(payload))
+
+    code, output, errors = invoke(env, "jobs", "local")
+    assert code == 0, errors
+    rows = {r["job_id"]: (r["mem_per_unit"], r["priority"]) for r in json.loads(output)["items"]}
+    assert rows == {"42": ("4G/GPU", None), "43": ("8G/GPU", None)}
+
+
+def test_pending_jobs_with_no_submit_time_or_memory_leave_both_unknown(native_client):
+    env, path, payload = native_client
+    job = payload["jobs"][0]
+    job.update(job_state=["PENDING"], submit_time=number(0), memory_per_tres="",
+               memory_per_node=number(0, present=False))
+    payload["jobs"] = [{**job, "job_id": idx, "memory_per_cpu": number(masked)}
+                       for idx, masked in enumerate((2**63 - 2, 2**63 - 1), 1)]
+    path.write_text(json.dumps(payload))
+
+    code, output, errors = invoke(env, "jobs", "local")
+    assert code == 0, errors
+    rows = json.loads(output)["items"]
+    assert [(r["submit_time"], r["run_wait_seconds"], r["mem_per_unit"]) for r in rows] == [
+        (None, None, None), (None, None, None),
+    ]
+
+
+def test_queue_selects_only_the_matching_installed_companion(native_client, tmp_path, monkeypatch):
+    env, _, payload = native_client
+    monkeypatch.setattr("sai_cli.local_jobs.__file__", str(tmp_path / "src/sai_cli/local_jobs.py"))
+    for release, job_id in (("25.11", 2511), ("26.11", 2611)):
+        binary = tmp_path / "libexec" / platform.machine() / release / "sai-slurm-jobs"
+        binary.parent.mkdir(parents=True)
+        job = {**payload["jobs"][0], "job_id": job_id, "user_id": os.geteuid()}
+        document = json.dumps({**payload, "jobs": [job]})
+        binary.write_text(f"#!{sys.executable}\nprint({document!r})\n")
+        binary.chmod(0o755)
+
+    for version, expected in (("25.11.9", "2511"), ("26.11.0-1", "2611"), ("26.05.6", "42")):
+        code, output, errors = invoke({**env, "NATIVE_SQUEUE_VERSION": f"slurm {version}"}, "jobs", "local")
+        assert code == 0, errors
+        assert json.loads(output)["items"][0]["job_id"] == expected
 
 
 @pytest.mark.parametrize("arguments,expected", [

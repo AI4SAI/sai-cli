@@ -13,9 +13,10 @@ def tree_client(native_client):
     env, path, payload = native_client
     directory = path.parent
     env.update(TREE_CALLS=str(directory/'tree-calls.jsonl'),
-               TREE_ROWS='cluster-a|research|alice|/research/0-alice/\n'
-                         'cluster-a|project-a|alice|/research/project-a/0-alice/\n'
-                         'cluster-a|project-a|bob|/research/project-a/0-bob/\n',
+               TREE_ROWS='cluster-a|research|alice||/research/0-alice/\n'
+                         'cluster-a|project-a|alice||/research/project-a/0-alice/\n'
+                         'cluster-a|project-a|bob||/research/project-a/0-bob/\n'
+                         'cluster-a|other|bob|research|/other/0-bob/research/\n',
                SACCTMGR_CLUSTERS='wrong-cluster', SCONTROL_FUTURE='1')
     program = f'#!{sys.executable}\n' + '''
 import json,os,sys
@@ -57,7 +58,7 @@ def test_subtree_uses_native_expansion_and_one_scoped_queue_read(tree_client):
     calls=[json.loads(line) for line in Path(env['TREE_CALLS']).read_text().splitlines()]
     assert calls[0]['argv']==['--json','ping']
     assert calls[1]['argv']==['-nP','show','assoc','WithSubAccounts','where','cluster=cluster-a',
-                             'account=research','format=Cluster,Account,User,Lineage']
+                             'account=research','format=Cluster,Account,User,Partition,Lineage']
     assert not any(call['unexpected_env'] for call in calls)
     assert all(call['slurm_conf']=='native-slurm.conf' for call in calls)
     queue=json.loads(Path(env['NATIVE_CALL']).read_text())
@@ -68,7 +69,7 @@ def test_subtree_uses_native_expansion_and_one_scoped_queue_read(tree_client):
 
 def test_explicit_project_subtree_does_not_expand_to_parent_or_sibling(tree_client):
     env,path,payload=tree_client
-    env['TREE_ROWS']='cluster-a|project-a|alice|/research/project-a/0-alice/\n'
+    env['TREE_ROWS']='cluster-a|project-a|alice||/research/project-a/0-alice/\n'
     payload['jobs']=payload['jobs'][1:];path.write_text(json.dumps(payload))
     code,raw,error=invoke(env,'jobs','local','--with-subaccounts','-A','project-a','-u','bob','-t','R')
     assert code==0 and not error
@@ -80,22 +81,47 @@ def test_explicit_project_subtree_does_not_expand_to_parent_or_sibling(tree_clie
 
 def test_parent_row_can_be_hidden_while_native_child_lineage_identifies_subtree(tree_client):
     env,_,_=tree_client
-    env['TREE_ROWS']='cluster-a|project-a|alice|/research/project-a/0-alice/\n'
+    env['TREE_ROWS']='cluster-a|project-a|alice||/research/project-a/0-alice/\n'
     code,raw,error=invoke(env,'jobs','local','-A','research','--with-subaccounts')
     assert code==0 and not error and json.loads(raw)['filters']['accounts']=='project-a,research'
 
 
+def test_native_pattern_match_never_expands_the_literal_subtree(tree_client):
+    env, path, payload = tree_client
+    env['TREE_ROWS'] = ('cluster-a|lab_a|||/lab_a/\n'
+                        'cluster-a|labxa|||/labxa/\n')
+    payload['jobs'] = []
+    path.write_text(json.dumps(payload))
+    code, raw, error = invoke(env, 'jobs', 'local', '-A', 'lab_a', '--with-subaccounts')
+    assert code == 0, error
+    assert json.loads(raw)['filters']['accounts'] == 'lab_a'
+
+
+def test_root_subtree_accepts_the_native_root_and_partition_associations(tree_client):
+    env, _, _ = tree_client
+    env['TREE_ROWS'] = ('cluster-a|root|||/\n'
+                        'cluster-a|root|alice|short|/0-alice/short/\n'
+                        'cluster-a|research|||/research/\n'
+                        'cluster-a|project-a|bob|batch|/research/project-a/0-bob/batch/\n')
+    code, raw, error = invoke(env, 'jobs', 'local', '-A', 'root', '--with-subaccounts')
+    assert code == 0, error
+    assert json.loads(raw)['filters']['accounts'] == 'project-a,research,root'
+    association_call = json.loads(Path(env['TREE_CALLS']).read_text().splitlines()[1])
+    assert 'cluster=cluster-a' in association_call['argv'] and 'account=root' not in association_call['argv']
+
+
 @pytest.mark.parametrize('rows',[
     '',
-    'cluster-b|research|alice|/research/0-alice/\n',
-    'cluster-a|project-a|alice|/research-other/project-a/0-alice/\n',
-    'cluster-a|project-a|alice|/research/not-project-a/0-alice/\n',
-    'cluster-a|research|alice|/research/0-bob/\n',
-    'cluster-a|research,other|alice|/research/0-alice/\n',
-    'cluster-a|research|alice|/research/0-alice/|extra\n',
-    'cluster-a|research|alice|/research/0-alice/\x1b\n',
-    'cluster-a|project-a|alice|/research/project-a/0-alice/\n'
-    'cluster-a|project-a|bob|/research/other/project-a/0-bob/\n',
+    'cluster-b|research|alice||/research/0-alice/\n',
+    'cluster-a|project-a|alice||/research-other/project-a/0-alice/\n',
+    'cluster-a|project-a|alice||/research/not-project-a/0-alice/\n',
+    'cluster-a|research|alice||/research/0-bob/\n',
+    'cluster-a|research|alice|batch|/research/0-alice/other/\n',
+    'cluster-a|research,other|alice||/research/0-alice/\n',
+    'cluster-a|research|alice||/research/0-alice/|extra\n',
+    'cluster-a|research|alice||/research/0-alice/\x1b\n',
+    'cluster-a|project-a|alice||/research/project-a/0-alice/\n'
+    'cluster-a|project-a|bob||/research/other/project-a/0-bob/\n',
 ])
 def test_invalid_or_missing_hierarchy_never_falls_back_to_a_broader_or_partial_queue(tree_client,rows):
     env,_,_=tree_client;env['TREE_ROWS']=rows

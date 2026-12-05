@@ -14,10 +14,15 @@ def associations(*, environ: Mapping[str, str], timeout: float,
                if not key.startswith(("SACCTMGR_", "SCONTROL_"))}
     context = read_native_json(["scontrol", "--json", "ping"], environ=environ, timeout=timeout)
     cluster, _ = native_header(context)
+    conditions = ["cluster=" + cluster]
+    if root is None:
+        conditions.append("user=" + user)
+    elif root != "root":
+        # WithSubAccounts matches a lineage component. Slurm stores root as "/".
+        conditions.append("account=" + root)
     raw = read_native_output(
         ["sacctmgr", "-nP", "show", "assoc", *(["WithSubAccounts"] if root is not None else []), "where",
-         "cluster=" + cluster, "account=" + root if root is not None else "user=" + user,
-         "format=Cluster,Account,User,Lineage"],
+         *conditions, "format=Cluster,Account,User,Partition,Lineage"],
         environ=environ, timeout=timeout, max_output_bytes=1024 * 1024, reject_stderr=True,
     )
     try:
@@ -28,21 +33,27 @@ def associations(*, environ: Mapping[str, str], timeout: float,
     result = []
     for row in rows:
         fields = row.split("|")
-        if len(fields) != 4:
+        if len(fields) != 5:
             raise invalid_native()
-        row_cluster, account, row_user, lineage = fields
+        row_cluster, account, row_user, partition, lineage = fields
         if (row_cluster != cluster or not account or any(char in account for char in ",/|")
                 or native_text(row) != row or not lineage.startswith("/") or not lineage.endswith("/")):
             raise invalid_native()
-        path = lineage[1:-1].split("/")
+        path = ["root", *lineage.split("/")[1:-1]]
         if user is not None and row_user != user:
             raise invalid_native()
         if row_user:
-            if path[-1] != "0-" + row_user:
+            tail = ["0-" + row_user, partition] if partition else ["0-" + row_user]
+            if path[-len(tail):] != tail:
                 raise invalid_native()
-            path.pop()
-        if not path or path[-1] != account or (root is not None and root not in path) or not all(path):
+            del path[-len(tail):]
+        elif partition:
             raise invalid_native()
+        if path[-1] != account or not all(path):
+            raise invalid_native()
+        if root is not None and root not in path:
+            # Slurm's lineage pattern can also match a similar account or a partition.
+            continue
         if account in paths and paths[account] != tuple(path):
             raise invalid_native()
         paths[account] = tuple(path)

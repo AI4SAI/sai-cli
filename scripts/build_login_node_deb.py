@@ -207,7 +207,7 @@ def _public_umask():
 
 
 def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False,
-          slurm_include_dir: Path | None = None) -> tuple[Path, Path]:
+          slurm_include_dir: Path | None = None, slurm_library_dir: Path | None = None) -> tuple[Path, Path]:
     """Build the package from the exact committed HEAD snapshot.
 
     ``allow_dirty`` exists for local tests and diagnostics only.  Even when it
@@ -216,13 +216,13 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
     silently mixed into a formal artifact.
     """
 
+    if slurm_library_dir is not None and slurm_include_dir is None:
+        raise ValueError("--slurm-library-dir requires --slurm-include-dir")
     commit, version, clean, remote_reachable, timestamp = _git_provenance(
         allow_dirty=allow_dirty
     )
     if with_tui:
         version += ".tui"
-    if slurm_include_dir is not None:
-        version += ".slurm-" + platform.machine().replace("_", "-")
     # Validate the checkout-side package inputs before creating the archive.
     _source_files()
     output_dir = output_dir.resolve()
@@ -246,6 +246,29 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
             raise RuntimeError("wheel build did not produce exactly one artifact")
         wheel = wheels[0]
         _safe_wheel_members(wheel)
+
+        native_reader = None
+        native_source = source_dir / "site/native-jobs"
+        helper = root / "sai-slurm-jobs"
+        if slurm_include_dir is not None:
+            library = "-lslurm"
+            check_env = build_environment.copy()
+            if slurm_library_dir is not None:
+                library_dir = slurm_library_dir.resolve()
+                library = str(library_dir / "libslurm.so")
+                check_env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+                    str(library_dir), check_env.get("LD_LIBRARY_PATH"),
+                )))
+            subprocess.run([
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie",
+                "-I", str(slurm_include_dir.resolve()), str(native_source / "sai-slurm-jobs.c"),
+                library, "-o", str(helper),
+            ], check=True, env=build_environment)
+            native_reader = json.loads(subprocess.check_output([str(helper), "--version"], text=True, env=check_env))
+            header = native_reader["slurm_header_version"]
+            series = f"{header >> 16}.{(header >> 8) & 0xff:02d}"
+            native_reader["architecture"] = platform.machine()
+            version += f".slurm-{series}-" + platform.machine().replace("_", "-")
 
         stage = root / PACKAGE_NAME
         release_rel = PurePosixPath("cli/releases") / version / "site-packages"
@@ -272,19 +295,11 @@ def build(*, output_dir: Path, allow_dirty: bool = False, with_tui: bool = False
         for path in release.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
 
-        native_reader = None
-        if slurm_include_dir is not None:
-            native_source = source_dir / "site/native-jobs"
-            helper = release.parent / "libexec" / platform.machine() / "sai-slurm-jobs"
-            helper.parent.mkdir(parents=True)
-            subprocess.run([
-                "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie",
-                "-I", str(slurm_include_dir.resolve()), str(native_source / "sai-slurm-jobs.c"),
-                "-lslurm", "-o", str(helper),
-            ], check=True, env=build_environment)
+        if native_reader is not None:
+            helper_dir = release.parent / "libexec" / platform.machine() / series
+            helper_dir.mkdir(parents=True)
             helper.chmod(0o755)
-            native_reader = json.loads(subprocess.check_output([str(helper), "--version"], text=True))
-            native_reader["architecture"] = platform.machine()
+            helper.rename(helper_dir / helper.name)
             for name in ("sai-slurm-jobs.c", "README.md", "COPYING"):
                 _write(release.parent / "share/native-jobs" / name, (native_source / name).read_bytes(), mode=0o644)
             _write(release.parent / "share/native-jobs/LICENSE", (source_dir / "LICENSE").read_bytes(), mode=0o644)
@@ -423,10 +438,11 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=REPO_ROOT / "dist" / "deb")
     parser.add_argument("--allow-dirty", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--with-tui", action="store_true", help="bundle the pinned terminal UI dependencies in the shared release")
-    parser.add_argument("--slurm-include-dir", type=Path, help="build the native queue reader against installed Slurm 26.05 headers and library")
+    parser.add_argument("--slurm-include-dir", type=Path, help="build the native queue reader with the site's matching Slurm headers and client library")
+    parser.add_argument("--slurm-library-dir", type=Path, help="directory containing libslurm.so when using a separate Slurm installation")
     args = parser.parse_args()
     artifact, manifest = build(output_dir=args.output_dir, allow_dirty=args.allow_dirty, with_tui=args.with_tui,
-                              slurm_include_dir=args.slurm_include_dir)
+                              slurm_include_dir=args.slurm_include_dir, slurm_library_dir=args.slurm_library_dir)
     print(f"SAI_CLI_DEB={artifact}")
     print(f"SAI_CLI_DEB_MANIFEST={manifest}")
     print(f"SAI_CLI_DEB_SHA256={_sha256(artifact)}")

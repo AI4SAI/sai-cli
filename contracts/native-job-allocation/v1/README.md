@@ -16,7 +16,9 @@ native diagnostic text leave the reader.
 An allocated observation performs three bounded native reads: one exact
 `scontrol --local show job ID --json`, the existing native hostlist expansion,
 and one `sinfo --json --local --Node --nodes=...` restricted to those verified
-nodes. An unallocated job needs only its job observation. There is no per-node
+nodes. An unallocated job needs only its job observation. On an empty job
+response the reader checks controller reachability, because `scontrol` can
+return an empty list even when the job request fails. There is no per-node
 SSH, historical query, collector or privilege change.
 
 For pending `AssocGrpJobsLimit`, one optional native association JSON read may add

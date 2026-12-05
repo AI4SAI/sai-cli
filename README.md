@@ -29,8 +29,9 @@ hardware details; arrow/page keys scroll, `r` refreshes, and Escape returns to t
 selected row. Native account names are also available as
 JSON through `sai account local`. These reads do not change your shell or defaults.
 
-Native adapters have been exercised with Slurm 26.05.1 and Lustre 2.17;
-other native versions are not yet qualified.
+On-cluster checks cover Slurm 26.05.1 and Lustre 2.17. Offline checks also
+cover local Slurm queries and the optional queue reader on 25.11.9, 26.05.6
+and 26.11.0.
 Pending-job details can include the account limit and service level recorded by
 the site writer. The record time is shown separately from the current job state.
 This optional context follows native visibility and does not require Portal login.

@@ -33,6 +33,8 @@ with Path(os.environ['TOPOLOGY_CALLS']).open('a') as out:
     out.write(json.dumps({'argv':sys.argv,'uid':os.geteuid(),'secret':'SAI_TOKEN' in os.environ})+'\\n')
 if sys.argv[1:3] == ['show','hostnames']:
     print('compute-a\\ncompute-b')
+elif sys.argv[1:] == ['--local', '--json', 'ping']:
+    print(os.environ['TOPOLOGY_PING'])
 else:
     print(Path(os.environ['TOPOLOGY_NODES' if Path(sys.argv[0]).name == 'sinfo' else 'NATIVE_PAYLOAD']).read_text())
 ''')
@@ -91,10 +93,23 @@ def test_pending_array_zero_and_native_failure_do_not_invent_allocations(topolog
     assert invoke(env,'jobs','local','--job-id','40_8')[0]==5
 
 
-def test_empty_exact_selector_never_falls_back_to_the_queue(topology_client):
+@pytest.mark.parametrize('selector', ['', '0', '4294967296', '40_4294967294'])
+def test_invalid_exact_selector_never_falls_back_to_the_queue(topology_client, selector):
     env,_,_=topology_client
-    assert invoke(env,'jobs','local','--job-id','')[0]==2
+    assert invoke(env,'jobs','local','--job-id',selector)[0]==2
     assert not Path(env['TOPOLOGY_CALLS']).exists() and not Path(env['NATIVE_CALL']).exists()
+
+
+@pytest.mark.parametrize('responding,expected', [([False], 'native_query_failed'), ([False, True], 'not_found')])
+def test_empty_job_response_checks_controller_reachability(topology_client, responding, expected):
+    env, path, payload = topology_client
+    payload['jobs'] = []
+    path.write_text(json.dumps(payload))
+    env['TOPOLOGY_PING'] = json.dumps({'meta': payload['meta'], 'errors': [], 'warnings': [],
+                                      'pings': [{'responding': value} for value in responding]})
+    code, output, error = invoke(env, 'jobs', 'local', '--job-id', '42')
+    assert code in (5, 6) and not output
+    assert json.loads(error)['error']['code'] == expected
 
 
 @pytest.mark.parametrize('width',[40,80])
