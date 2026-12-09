@@ -114,6 +114,11 @@ def test_prompt_dir_account_inference_agrees_with_job_submit_lua(tmp_path):
         "/org/org-example/proj-study/exp",
         "/org/org-example/proj-study/../share",
         "/org/org-example/proj-UPPER/run",
+        "/org/org-example/proj-study\n",
+        "/org/org-example\n",
+        f"/home/{USER}\n",  # public-scan: allow-test-vector
+        f"/home/{USER}/run\n",  # public-scan: allow-test-vector
+        "/org/org-example/proj-study/sub\n",
         "/var/scratch/unrecognized",
     ]
     for path in cases:
@@ -123,7 +128,9 @@ def test_prompt_dir_account_inference_agrees_with_job_submit_lua(tmp_path):
                 "--noprofile",
                 "--norc",
                 "-c",
-                'source "$1"; if _sai_infer_dir_account "$2" "$3"; then printf "%s" "$_SAI_INFERRED_ACCOUNT"; fi',
+                'shopt -s nocasematch; source "$1"; '
+                'if _sai_infer_dir_account "$2" "$3"; then printf "%s" "$_SAI_INFERRED_ACCOUNT"; fi; '
+                'shopt -q nocasematch',
                 "bash",
                 str(SCRIPT),
                 path,
@@ -166,9 +173,9 @@ def test_interactive_prompt_tracks_cd_distinguishes_default_vs_unresolved_and_av
     sandbox_script = tmp_path / "default_workdir_sandbox.bash"
     text = SCRIPT.read_text(encoding="utf-8")
     text = text.replace(
-        '_sai_phys_pwd=$(builtin pwd -P 2>/dev/null) || _sai_phys_pwd=$PWD',
-        '_sai_phys_pwd=$(builtin pwd -P 2>/dev/null) || _sai_phys_pwd=$PWD\n'
-        f'    _sai_phys_pwd=${{_sai_phys_pwd#{sandbox}}}',
+        "    if _sai_infer_dir_account_inner \"$_sai_phys_pwd\" \"${_SAI_PROMPT_USER:-}\"; then",
+        f"    _sai_phys_pwd=${{_sai_phys_pwd#{sandbox}}}\n"
+        "    if _sai_infer_dir_account_inner \"$_sai_phys_pwd\" \"${_SAI_PROMPT_USER:-}\"; then",
     )
     sandbox_script.write_text(text, encoding="utf-8")
 
@@ -282,3 +289,65 @@ def test_array_prompt_command_and_noninteractive_shells_are_preserved(tmp_path):
     )
     assert non_interactive.stdout == "custom_hook|\n"
     assert non_interactive.stderr == ""
+
+
+def test_nocasematch_nopromptvars_and_trailing_newline_directory_in_interactive_shell(tmp_path):
+    sandbox = tmp_path / "root"
+    upper_proj = sandbox / "org" / "lab" / "proj-UPPER" / "run"
+    newline_proj = sandbox / "org" / "lab" / "proj-study\n"
+    valid_proj = sandbox / "org" / "lab" / "proj-study"
+    for directory in (upper_proj, newline_proj, valid_proj):
+        directory.mkdir(parents=True)
+
+    sandbox_script = tmp_path / "default_workdir_shopt.bash"
+    text = SCRIPT.read_text(encoding="utf-8").replace(
+        '    if _sai_infer_dir_account_inner "$_sai_phys_pwd" "${_SAI_PROMPT_USER:-}"; then',
+        f'    _sai_phys_pwd=${{_sai_phys_pwd#{sandbox}}}\n'
+        '    if _sai_infer_dir_account_inner "$_sai_phys_pwd" "${_SAI_PROMPT_USER:-}"; then',
+    )
+    sandbox_script.write_text(text, encoding="utf-8")
+
+    commands = (
+        "PS1='PROMPT> '\n"
+        "shopt -s nocasematch\n"
+        "shopt -u promptvars\n"
+        "prev_hook() { PREV_RC=$?; return $PREV_RC; }\n"
+        "PROMPT_COMMAND=prev_hook\n"
+        f'source "{sandbox_script}"\n'
+        f'cd "{upper_proj}"\n'
+        "true\n"
+        'printf "STATE1:rc=%s|prev=%s|acct=%s|nocase=%s|pvars=%s\\n" '
+        '"$?" "$PREV_RC" "$_SAI_PROMPT_ACCOUNT" '
+        '"$(shopt -q nocasematch && echo on || echo off)" '
+        '"$(shopt -q promptvars && echo on || echo off)"\n'
+        f'cd "{valid_proj}"\n'
+        'printf "STATE2:acct=%s\\n" "$_SAI_PROMPT_ACCOUNT"\n'
+        f'cd "{sandbox / "org" / "lab"}"$'"'/proj-study\\n'"'\n'
+        'printf "STATE3:acct=%s|nocase=%s|pvars=%s\\n" '
+        '"$_SAI_PROMPT_ACCOUNT" '
+        '"$(shopt -q nocasematch && echo on || echo off)" '
+        '"$(shopt -q promptvars && echo on || echo off)"\n'
+        "exit 0\n"
+    )
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-i"],
+        input=commands,
+        env={
+            **os.environ,
+            "_SAI_LOGIN_ACCOUNT": "org-default",
+            "_SAI_LOGIN_DIRECTORY_ENTERED": "1",
+        },
+        cwd=str(tmp_path),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "STATE1:rc=0|prev=0|acct=lab|nocase=on|pvars=off" in proc.stdout
+    assert "STATE2:acct=proj-study" in proc.stdout
+    assert "STATE3:acct=lab|nocase=on|pvars=off" in proc.stdout
+    # Under shopt -u promptvars, PS1 must show concrete [acct:...] badges, never literal ${_SAI_PROMPT_BADGE}.
+    assert "_SAI_PROMPT_BADGE" not in proc.stderr
+    assert "[acct:proj-UPPER]" not in proc.stderr
+    assert "[acct:lab] PROMPT>" in proc.stderr
+    assert "[acct:proj-study] PROMPT>" in proc.stderr

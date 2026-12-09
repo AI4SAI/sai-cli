@@ -1,5 +1,5 @@
 # Sourced by the shared interactive login profile; native Slurm owns the default.
-_sai_default_context() {
+_sai_default_context_inner() {
     local LC_ALL=C
     local username config key equal value extra cluster='' rows
     local row_cluster account row_user partition lineage suffix parent candidate selected='' selected_account=''
@@ -7,7 +7,7 @@ _sai_default_context() {
     local token='^[a-z][a-z0-9_-]{0,63}$'
 
     username=$(id -un) || return 1
-    [[ $username =~ $token ]] || return 1
+    [[ $username != *$'\n'* && $username =~ $token ]] || return 1
     config=$(timeout 2s scontrol show config 2>/dev/null) || return 1
     while read -r key equal value extra; do
         [[ $key == ClusterName && $equal == = ]] || continue
@@ -52,7 +52,18 @@ _sai_default_context() {
     printf '%s\t%s\n' "$selected_account" "$selected"
 }
 
-_sai_infer_dir_account() {
+_sai_default_context() {
+    local _sai_nocase=0 _sai_ret=0
+    if shopt -q nocasematch; then
+        _sai_nocase=1
+        shopt -u nocasematch
+    fi
+    _sai_default_context_inner "$@" || _sai_ret=$?
+    (( _sai_nocase )) && shopt -s nocasematch
+    return "$_sai_ret"
+}
+
+_sai_infer_dir_account_inner() {
     local LC_ALL=C
     local path=${1:-} username=${2:-}
     local token='^[a-z][a-z0-9_-]{0,63}$'
@@ -83,9 +94,9 @@ _sai_infer_dir_account() {
     root=${components[0]}
     owner=${components[1]}
     child=${components[2]:-}
-    [[ $root =~ $token && $owner =~ $token ]] || return 1
+    [[ $root != *$'\n'* && $owner != *$'\n'* && $root =~ $token && $owner =~ $token ]] || return 1
     if [[ $root == org ]]; then
-        if [[ $child =~ $token && $child == proj-* ]]; then
+        if [[ $child != *$'\n'* && $child =~ $token && $child == proj-* ]]; then
             _SAI_INFERRED_ACCOUNT=$child
             return 0
         fi
@@ -98,24 +109,58 @@ _sai_infer_dir_account() {
     return 0
 }
 
+_sai_infer_dir_account() {
+    local _sai_nocase=0 _sai_ret=0
+    if shopt -q nocasematch; then
+        _sai_nocase=1
+        shopt -u nocasematch
+    fi
+    _sai_infer_dir_account_inner "$@" || _sai_ret=$?
+    (( _sai_nocase )) && shopt -s nocasematch
+    return "$_sai_ret"
+}
+
+_sai_apply_prompt_badge() {
+    [[ -n ${PS1:-} && -n ${_SAI_PROMPT_BADGE:-} ]] || return 0
+    if [[ -n ${_SAI_PROMPT_APPLIED_BADGE:-} && $PS1 == *"${_SAI_PROMPT_APPLIED_BADGE}"* ]]; then
+        if [[ ${_SAI_PROMPT_APPLIED_BADGE} != "${_SAI_PROMPT_BADGE}" ]]; then
+            PS1="${PS1%%"${_SAI_PROMPT_APPLIED_BADGE}"*}${_SAI_PROMPT_BADGE}${PS1#*"${_SAI_PROMPT_APPLIED_BADGE}"}"
+            _SAI_PROMPT_APPLIED_BADGE=$_SAI_PROMPT_BADGE
+        fi
+        return 0
+    fi
+    if [[ $PS1 != *"${_SAI_PROMPT_BADGE}"* ]]; then
+        PS1="${_SAI_PROMPT_BADGE}${PS1}"
+    fi
+    _SAI_PROMPT_APPLIED_BADGE=$_SAI_PROMPT_BADGE
+}
+
 _sai_update_prompt() {
     local _sai_rc=$?
-    if [[ -n ${PS1:-} && $PS1 != *'${_SAI_PROMPT_BADGE}'* ]]; then
-        PS1='${_SAI_PROMPT_BADGE}'"$PS1"
+    local _sai_nocase=0
+    if shopt -q nocasematch; then
+        _sai_nocase=1
+        shopt -u nocasematch
     fi
     if [[ $PWD == "${_SAI_PROMPT_LAST_PWD:-}" \
         && ${_SAI_LOGIN_ACCOUNT:-} == "${_SAI_PROMPT_LAST_DEFAULT:-}" \
-        && -n ${_SAI_PROMPT_BADGE+x} ]]; then
+        && -n ${_SAI_PROMPT_BADGE:-} ]]; then
+        _sai_apply_prompt_badge
+        (( _sai_nocase )) && shopt -s nocasematch
         return "$_sai_rc"
     fi
     local LC_ALL=C
     local _sai_phys_pwd _sai_token='^[a-z][a-z0-9_-]{0,63}$'
-    _sai_phys_pwd=$(builtin pwd -P 2>/dev/null) || _sai_phys_pwd=$PWD
-    if _sai_infer_dir_account "$_sai_phys_pwd" "${_SAI_PROMPT_USER:-}"; then
+    if _sai_phys_pwd=$(builtin pwd -P 2>/dev/null && printf x); then
+        _sai_phys_pwd=${_sai_phys_pwd%$'\n'x}
+    else
+        _sai_phys_pwd=$PWD
+    fi
+    if _sai_infer_dir_account_inner "$_sai_phys_pwd" "${_SAI_PROMPT_USER:-}"; then
         _SAI_PROMPT_ACCOUNT=$_SAI_INFERRED_ACCOUNT
         _SAI_PROMPT_ACCOUNT_SOURCE=directory
         _SAI_PROMPT_BADGE="[acct:$_SAI_PROMPT_ACCOUNT] "
-    elif [[ ${_SAI_LOGIN_ACCOUNT:-} =~ $_sai_token ]]; then
+    elif [[ ${_SAI_LOGIN_ACCOUNT:-} != *$'\n'* && ${_SAI_LOGIN_ACCOUNT:-} =~ $_sai_token ]]; then
         _SAI_PROMPT_ACCOUNT=$_SAI_LOGIN_ACCOUNT
         _SAI_PROMPT_ACCOUNT_SOURCE=default
         _SAI_PROMPT_BADGE="[acct:$_SAI_LOGIN_ACCOUNT (default)] "
@@ -125,8 +170,10 @@ _sai_update_prompt() {
         _SAI_PROMPT_BADGE='[acct:unresolved] '
     fi
     unset _SAI_INFERRED_ACCOUNT
+    _sai_apply_prompt_badge
     _SAI_PROMPT_LAST_PWD=$PWD
     _SAI_PROMPT_LAST_DEFAULT=${_SAI_LOGIN_ACCOUNT:-}
+    (( _sai_nocase )) && shopt -s nocasematch
     return "$_sai_rc"
 }
 

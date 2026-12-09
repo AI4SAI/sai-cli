@@ -51,7 +51,8 @@ account for the current physical directory:
   account was resolved.
 
 The prompt badge is a preview only. It preserves existing string or array
-`PROMPT_COMMAND` entries and the previous command's exit status, leaves
+`PROMPT_COMMAND` entries, user `shopt` settings (including `nocasematch` and
+`nopromptvars`) and the previous command's exit status, leaves
 noninteractive shells and script output untouched, never exports `SBATCH_ACCOUNT`
 or mutates `_SAI_LOGIN_ACCOUNT`, and caches `$PWD` so repainting an unchanged
 prompt or changing directories makes no scheduler or network round trip. An
