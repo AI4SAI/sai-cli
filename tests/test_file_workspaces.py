@@ -126,7 +126,7 @@ def test_directory_json_and_offline_authorization_discovery(tmp_path):
     assert operation["source"] == "portal" and operation["effect"] == "read"
     assert operation["required_scopes"] == ["sai.ssh.mounts.read"]
     assert authorization_scopes(parser, ["storage", "directories"]) == ("sai.ssh.mounts.read",)
-    assert {item["name"] for item in operation["parameters"]} >= {"site", "limit", "cursor", "format"}
+    assert {item["name"] for item in operation["parameters"]} >= {"site", "limit", "cursor", "example", "format"}
 
 
 @pytest.mark.parametrize("field,bad", [("kind", []), ("role", {}), ("reason", [])])
@@ -168,3 +168,240 @@ def test_installed_directory_reader_continues_and_surfaces_scope_or_source_failu
             assert json.loads(result.stderr)["error"]["code"] == expected
             assert "private-provider-data" not in result.stderr
         assert len(calls) == 4
+
+
+def _share_item(*, path: str = "/org/org-example/share", role: str = "write", label: str = "Org Share") -> dict:
+    base = deepcopy(sample()["items"][0])
+    writable = role == "write"
+    reason = None if writable else "read_only"
+    base.update(
+        workspace_ref="file:share-org-example",
+        workspace_mount_ref="wm1:share-org-example:" + "b" * 64,
+        kind="org_share",
+        label=label,
+        path_label="org-example/share",
+        scope_ref="org:org-example",
+        scope_label="Org Example",
+        path=path,
+        role=role,
+        account_workspace_key="org:org-example",
+    )
+    base["actions"] = {
+        "browse": {"allowed": True, "reason": None},
+        "reference": {"allowed": True, "reason": None},
+        "work_directory": {"allowed": writable, "reason": reason},
+        "edit": {"allowed": writable, "reason": reason},
+        "terminal": {"allowed": writable, "reason": reason},
+        "byok": {"allowed": writable, "reason": reason},
+        "sai_model": {"allowed": True, "reason": None},
+        "compute": {"allowed": True, "reason": None},
+    }
+    return base
+
+
+def test_shared_conda_guidance_respects_share_access_pagination_and_format_rules(tmp_path):
+    # JSON format rejects --example without making any HTTP request.
+    with _server(sample()) as (origin, server):
+        out, err = StringIO(), StringIO()
+        rc = main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--example", "conda"],
+            environ=_env(tmp_path),
+            stdout=out,
+            stderr=err,
+        )
+    assert rc == 2 and not out.getvalue() and len(server.requests) == 0
+
+    # User WITHOUT share access (only project_root / home) is NOT offered any shared Conda environment.
+    no_share = sample()
+    with _server(no_share) as (origin, _):
+        table_out, err = StringIO(), StringIO()
+        assert main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--format", "table"],
+            environ=_env(tmp_path),
+            stdout=table_out,
+            stderr=err,
+        ) == 0
+        assert "Shared Conda example:" not in table_out.getvalue()
+
+        example_out = StringIO()
+        assert main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--example", "conda", "--format", "table"],
+            environ=_env(tmp_path),
+            stdout=example_out,
+            stderr=err,
+        ) == 0
+        assert example_out.getvalue().strip() == "No authorized organization share is available at this site."
+        assert "/org/org-example/share" not in example_out.getvalue()
+
+    # Read-only member after an empty filtered page 1 discovers the share on page 2.
+    member_page = {"schema_version": "file-workspace-discovery/v1", "site_id": "site-a",
+                   "items": [_share_item(role="read", label="Group\x1b[31mShare")], "next_cursor": None}
+
+    def paginated_member(call, count):
+        return (200, {**sample(), "items": [], "next_cursor": CURSOR}) if count == 1 else (200, member_page)
+
+    with http_endpoint(paginated_member) as (origin, calls):
+        out, err = StringIO(), StringIO()
+        assert main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--example", "conda", "--format", "table"],
+            environ=_env(tmp_path),
+            stdout=out,
+            stderr=err,
+        ) == 0, err.getvalue()
+        rendered = out.getvalue()
+        assert len(calls) == 2 and "\x1b" not in rendered
+        assert "/org/org-example/share/conda/envs/app-v1" in rendered
+        assert "requires a share maintainer with write access to publish" in rendered
+        assert 'CONDA_PKGS_DIRS="$HOME/.conda/pkgs"' in rendered
+        assert 'PYTHONUSERBASE="$HOME/.local"' in rendered
+
+
+def test_shared_conda_workflow_end_to_end_with_real_conda(tmp_path):
+    import shutil
+
+    conda = (
+        shutil.which("conda")
+        or (str(Path(os.environ["CONDA"]) / "bin" / "conda") if os.environ.get("CONDA") else None)
+        or (str(Path.home() / "miniconda3" / "bin" / "conda"))
+    )
+    if not conda or not Path(conda).is_file():
+        pytest.skip("conda executable is not installed on this runner")
+
+    share_root = tmp_path / "org" / "org-example" / "share"
+    share_root.mkdir(parents=True)
+    maintainer_home = tmp_path / "maintainer_home"
+    member_home = tmp_path / "member_home"
+    maintainer_home.mkdir()
+    member_home.mkdir()
+
+    maintainer_listing = {
+        "schema_version": "file-workspace-discovery/v1",
+        "site_id": "site-a",
+        "items": [_share_item(path=str(share_root), role="write")],
+        "next_cursor": None,
+    }
+    member_listing = {
+        "schema_version": "file-workspace-discovery/v1",
+        "site_id": "site-a",
+        "items": [_share_item(path=str(share_root), role="read")],
+        "next_cursor": None,
+    }
+
+    # 1. Maintainer discovers the share and follow-up command via sai storage directories.
+    with _server(maintainer_listing) as (origin, _):
+        list_out, err = StringIO(), StringIO()
+        assert main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--format", "table"],
+            environ=_env(tmp_path),
+            stdout=list_out,
+            stderr=err,
+        ) == 0
+        assert "Shared Conda example:" in list_out.getvalue()
+        follow = shlex.split(list_out.getvalue().split("Shared Conda example: ", 1)[1].splitlines()[0])
+        guide_out = StringIO()
+        assert main(follow[1:], environ=_env(tmp_path), stdout=guide_out, stderr=err) == 0
+        maintainer_guide = guide_out.getvalue()
+
+    expected_env = share_root / "conda" / "envs" / "app-v1"
+    assert str(expected_env) in maintainer_guide and "access: Read/write" in maintainer_guide
+
+    # 2. Ordinary member discovers the same canonical activation path from their read-only share.
+    with _server(member_listing) as (origin, _):
+        member_out, err = StringIO(), StringIO()
+        assert main(
+            ["storage", "directories", "--site", "site-a", "--base-url", origin, "--example", "conda", "--format", "table"],
+            environ=_env(tmp_path),
+            stdout=member_out,
+            stderr=err,
+        ) == 0
+        assert f"conda activate {shlex.quote(str(expected_env))}" in member_out.getvalue()
+
+    try:
+        # 3. Maintainer publishes version app-v1 using personal CONDA_PKGS_DIRS and seals it read-only.
+        maintainer_pkgs = maintainer_home / ".conda" / "pkgs"
+        maintainer_pkgs.mkdir(parents=True)
+        create = subprocess.run(
+            [
+                conda,
+                "create",
+                "--yes",
+                "--offline",
+                "--quiet",
+                "--override-channels",
+                "-c",
+                "conda-forge",
+                "--prefix",
+                str(expected_env),
+            ],
+            env={**os.environ, "HOME": str(maintainer_home), "CONDA_PKGS_DIRS": str(maintainer_pkgs)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert create.returncode == 0, create.stderr
+        program = expected_env / "bin" / "group-tool"
+        program.parent.mkdir(parents=True, exist_ok=True)
+        program.write_text(
+            '#!/bin/sh\nset -eu\nmkdir -p "$PYTHONUSERBASE/share"\n'
+            'printf "personal-ok" > "$PYTHONUSERBASE/share/note.txt"\n'
+            'printf "ACTIVE=%s|CACHE=%s\\n" "$CONDA_PREFIX" "$CONDA_PKGS_DIRS"\n',
+            encoding="utf-8",
+        )
+        program.chmod(0o755)
+        subprocess.run(["chmod", "-R", "u+rX,g+rX,a-w,o-rwx", str(expected_env)], check=True)
+
+        # 4. Member activates app-v1 with ordinary Conda and runs the installed program; user writes stay personal.
+        member_env = {
+            **os.environ,
+            "HOME": str(member_home),
+            "CONDA_PKGS_DIRS": str(member_home / ".conda" / "pkgs"),
+            "CONDA_ENVS_DIRS": str(member_home / ".conda" / "envs"),
+            "PIP_CACHE_DIR": str(member_home / ".cache" / "pip"),
+            "PYTHONUSERBASE": str(member_home / ".local"),
+        }
+        activate_and_run = subprocess.run(
+            [
+                "bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                f'eval "$({shlex.quote(conda)} shell.bash hook)" && '
+                f"conda activate {shlex.quote(str(expected_env))} && group-tool",
+            ],
+            env=member_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert activate_and_run.returncode == 0, activate_and_run.stderr
+        assert (
+            activate_and_run.stdout.strip()
+            == f"ACTIVE={expected_env}|CACHE={member_home / '.conda' / 'pkgs'}"
+        )
+        assert (member_home / ".local" / "share" / "note.txt").read_text(encoding="utf-8") == "personal-ok"
+
+        # 5. Member cannot modify packages or files inside the sealed shared environment.
+        mutate = subprocess.run(
+            [
+                conda,
+                "install",
+                "--yes",
+                "--offline",
+                "--override-channels",
+                "-c",
+                "conda-forge",
+                "--prefix",
+                str(expected_env),
+                "python",
+            ],
+            env=member_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert mutate.returncode != 0
+        with pytest.raises(PermissionError):
+            (expected_env / "bin" / "tamper").write_text("denied", encoding="utf-8")
+    finally:
+        if expected_env.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(expected_env)], check=True)
