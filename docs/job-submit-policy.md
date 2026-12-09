@@ -100,8 +100,11 @@ When a GPU TRES is requested, the submit hook applies these rules:
    exemption set.
 
 For all submissions, retain an explicit account; otherwise select the account
-from canonical `work_dir`, then the Slurm default. Warn on a mismatch or an
-unresolved directory, and reject when no account is available.
+from canonical `work_dir`, then the Slurm default. Explain the selected account
+and its selection source on accepted submissions, and reject when no account is
+available. `sai account preview` evaluates the same precedence locally before
+submission, keeping unavailable native default lookups unknown and marking the
+result as a preview distinct from Slurm's recorded job account.
 
 CPU-only jobs are not affected by the CPU or memory override checks. The first
 version deliberately does not reject `--mincpus`, topology fields,
@@ -230,8 +233,11 @@ directory-derived, default or previous account for comparison. For example:
 计费账户：personal-alice（显式指定，目录账户为 proj-research）
 ```
 
-Notices appear under the existing mismatch or unresolved-path conditions;
-matching accounts and unrelated updates stay quiet. Account restriction notices
+Accepted submissions always emit one notice naming the selected account and its
+source (`显式指定`, `按目录选择`, or `目录无法确定账户，沿用默认账户`), including
+comparison context when the explicit, directory-derived or default accounts
+differ. Rejected submissions emit only the policy rejection. On job
+modifications, matching `WorkDir` and unrelated updates stay quiet. Account restriction notices
 also use short Chinese reasons, such as `SAI账户 org-example：资金不足`.
 The selected account identifies where charges will accrue if the job runs.
 Final monetary settlement remains Portal-owned. Native commands retain their

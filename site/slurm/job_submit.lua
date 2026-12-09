@@ -147,9 +147,11 @@ local function apply_account_policy(job_desc, job_ptr)
     local explicit = nonempty(job_desc.account) and job_desc.account or nil
     if explicit then
         if inferred and explicit ~= inferred then
-            warn_billing_account(explicit, "显式指定，目录账户为 " .. inferred)
+            return true, explicit, "显式指定，目录账户为 " .. inferred
         elseif not inferred then
-            warn_billing_account(explicit, "显式指定，目录无法确定账户")
+            return true, explicit, "显式指定，目录无法确定账户"
+        elseif not job_ptr then
+            return true, explicit, "显式指定"
         end
         return true
     end
@@ -160,8 +162,7 @@ local function apply_account_policy(job_desc, job_ptr)
             local reason = job_ptr
                 and "目录无法确定账户，保留原账户"
                 or "目录无法确定账户，沿用默认账户"
-            warn_billing_account(fallback, reason)
-            return true
+            return true, fallback, reason
         end
         slurm.user_msg("ERROR: SAI account policy: no explicit, path-derived, or " .. label .. "is available.")
         return false
@@ -171,7 +172,9 @@ local function apply_account_policy(job_desc, job_ptr)
         local reason = job_ptr
             and "按新目录选择，原账户为 " .. fallback
             or "按目录选择，默认账户为 " .. fallback
-        warn_billing_account(inferred, reason)
+        return true, inferred, reason
+    elseif not job_ptr then
+        return true, inferred, "按目录选择"
     end
     return true
 end
@@ -220,9 +223,13 @@ local function validate_gpu_policy(job_desc, overrides)
 end
 
 function slurm_job_submit(job_desc, part_list, submit_uid)
-    if not apply_account_policy(job_desc) then return policy_error end
+    local ok, account, reason = apply_account_policy(job_desc)
+    if not ok then return policy_error end
     local result = validate_gpu_policy(job_desc, job_desc)
-    if result == slurm.SUCCESS then notify_account_restriction(job_desc) end
+    if result == slurm.SUCCESS then
+        if account then warn_billing_account(account, reason) end
+        notify_account_restriction(job_desc)
+    end
     return result
 end
 
@@ -253,7 +260,8 @@ function slurm_job_modify(job_desc, job_ptr, part_list, modify_uid)
             return policy_error
         end
     end
-    if not apply_account_policy(job_desc, job_ptr) then return policy_error end
+    local ok, account, reason = apply_account_policy(job_desc, job_ptr)
+    if not ok then return policy_error end
     local effective = {}
     local changed = job_desc.qos ~= nil or resource_override_error(job_desc) ~= nil
     for _, field in ipairs({"tres_per_job", "tres_per_node", "tres_per_socket", "tres_per_task"}) do
@@ -261,6 +269,7 @@ function slurm_job_modify(job_desc, job_ptr, part_list, modify_uid)
         changed = changed or job_desc[field] ~= nil
     end
     if not changed then
+        if account then warn_billing_account(account, reason) end
         notify_account_restriction(job_desc, job_ptr)
         return slurm.SUCCESS
     end
@@ -271,7 +280,10 @@ function slurm_job_modify(job_desc, job_ptr, part_list, modify_uid)
     end
     effective.qos = updated_qos(job_desc, job_ptr)
     local result = validate_gpu_policy(effective, job_desc)
-    if result == slurm.SUCCESS then notify_account_restriction(job_desc, job_ptr) end
+    if result == slurm.SUCCESS then
+        if account then warn_billing_account(account, reason) end
+        notify_account_restriction(job_desc, job_ptr)
+    end
     return result
 end
 

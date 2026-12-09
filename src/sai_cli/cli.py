@@ -250,6 +250,14 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     _add_format_argument(local_accounts)
     _operation(local_accounts, source="native", site=False, executables=("scontrol", "sacctmgr"),
                notes=("Native associations under the current UID; no Portal membership or default-account change.",))
+    preview_account = account_commands.add_parser("preview", help="preview which Slurm account a local submission would charge")
+    _add_connection_arguments(preview_account, suppress_defaults=True)
+    preview_account.add_argument("-A", "--account", help="explicit Slurm account requested for the submission")
+    preview_account.add_argument("-D", "--chdir", help="effective submission working directory (default: current directory)")
+    _add_format_argument(preview_account)
+    _operation(preview_account, source="native", site=False, executables=("scontrol", "sacctmgr"),
+               notes=("Preview only; Slurm associations authorize and record the final job account at submission.",
+                      "Precedence: explicit -A/--account, effective working directory, then Slurm default; an unavailable default lookup remains unknown."))
     defaults = account_commands.add_parser("defaults", help="show allowed accounts and site application receipts")
     _add_connection_arguments(defaults, suppress_defaults=True)
     _add_format_argument(defaults)
@@ -877,6 +885,12 @@ def main(
             result = read_local_accounts(args, environ=env)
             output.write(render_json(result.as_dict()) if output_format == "json" else
                          "Account\n" + "\n".join(result.values["accounts"]) + "\n")
+            return 0
+        if args.command == "account" and args.account_command == "preview":
+            from .local_accounts import read_submission_account_preview, render_submission_account_preview
+            result = read_submission_account_preview(args, environ=env)
+            output.write(render_json(result.as_dict(), ensure_ascii=True) if output_format == "json" else
+                         render_submission_account_preview(result))
             return 0
         if args.command == "storage" and args.storage_command == "local-quota":
             from .local_quota import read_local_quota, render_local_quota
