@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, localcontext
+from fractions import Fraction
 from typing import Callable, Mapping
 
 
@@ -22,28 +22,36 @@ class QuotaDimensionWarning:
     delivery_state: str | None = None
 
 
-def reaches_warning_threshold(used: Decimal | int, limit: Decimal | int) -> bool:
-    """Return True at or above 80% of a positive limit using exact arithmetic."""
-    used_dec = Decimal(used)
-    limit_dec = Decimal(limit)
-    if limit_dec <= 0 or used_dec < 0:
+def _to_fraction(value: str | int | Fraction) -> Fraction:
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return Fraction(value)
+    return Fraction(str(value))
+
+
+def reaches_warning_threshold(
+    used: str | int | Fraction, limit: str | int | Fraction
+) -> bool:
+    """Return True at or above 80% of a positive limit using exact rational arithmetic."""
+    used_frac = _to_fraction(used)
+    limit_frac = _to_fraction(limit)
+    if limit_frac <= 0 or used_frac < 0:
         return False
-    return used_dec * 5 >= limit_dec * 4
+    return used_frac * 5 >= limit_frac * 4
 
 
-def _format_percent(used: Decimal | int, limit: Decimal | int) -> str:
-    with localcontext() as ctx:
-        ctx.prec = 50
-        raw = (Decimal(used) * Decimal(100)) / Decimal(limit)
-        quantized = raw.quantize(Decimal("0.1"), rounding=ROUND_DOWN)
-    text = f"{quantized:f}"
-    return text[:-2] if text.endswith(".0") else text
+def _format_percent(used: str | int | Fraction, limit: str | int | Fraction) -> str:
+    ratio = _to_fraction(used) / _to_fraction(limit)
+    tenths = (ratio.numerator * 1000) // ratio.denominator
+    whole, frac = divmod(tenths, 10)
+    return f"{whole}" if frac == 0 else f"{whole}.{frac}"
 
 
-def _positive_decimal(value: str | int | None) -> Decimal | None:
+def _positive_fraction(value: str | int | None) -> Fraction | None:
     if value is None:
         return None
-    amount = Decimal(value)
+    amount = _to_fraction(value)
     return amount if amount > 0 else None
 
 
@@ -62,10 +70,10 @@ def _evaluate_dimension(
 ) -> QuotaDimensionWarning | None:
     if used_raw is None:
         return None
-    used = Decimal(used_raw)
-    soft = _positive_decimal(soft_raw)
-    hard = _positive_decimal(hard_raw)
-    effective = _positive_decimal(effective_raw)
+    used = _to_fraction(used_raw)
+    soft = _positive_fraction(soft_raw)
+    hard = _positive_fraction(hard_raw)
+    effective = _positive_fraction(effective_raw)
 
     soft_warn = soft is not None and reaches_warning_threshold(used, soft)
     hard_warn = hard is not None and reaches_warning_threshold(used, hard)

@@ -113,6 +113,66 @@ def test_exact_64bit_boundary_never_false_triggers_below_80_percent() -> None:
     assert reaches_warning_threshold(exact, limit)
 
 
+def test_high_precision_64char_decimals_never_round_up_or_raise_invalid_operation(
+    tmp_path: Path,
+) -> None:
+    # Counterexample 1: 30+ digit decimal strictly below 0.8 (would round to 4.0 under 28-digit Decimal).
+    just_below_30 = "0.799999999999999999999999999999"
+    just_below_64 = "0.7" + "9" * 61
+    assert len(just_below_64) == 64
+    assert not reaches_warning_threshold(just_below_30, "1")
+    assert not reaches_warning_threshold(just_below_64, "1")
+
+    for used_val in (just_below_30, just_below_64):
+        below_payload = _central_fixture(
+            used_tib=used_val,
+            effective_total_tib="1",
+            observed_soft_limit_tib="1",
+            observed_hard_limit_tib="1",
+            used_inodes=0,
+        )
+        rendered_below = render_storage_quota_summary(
+            StorageQuotaSummary.from_payload(
+                below_payload, workspace_key="personal:user-1", site_id="site-a", request_id="hp-below"
+            )
+        )
+        assert "Warning:" not in rendered_below and "79.9%" not in rendered_below
+
+    exact_above_64 = "0.8" + "0" * 60 + "1"
+    assert reaches_warning_threshold(exact_above_64, "1")
+
+    # Counterexample 2: used=1 (and 64-digit integer) with tiny positive decimal limit 1e-54 (and 1e-62).
+    limit_1e_minus_54 = "0." + "0" * 53 + "1"
+    limit_1e_minus_62 = "0." + "0" * 61 + "1"
+    assert len(limit_1e_minus_62) == 64
+    for tiny_limit, expected_pct in (
+        (limit_1e_minus_54, "1" + "0" * 56 + "%"),
+        (limit_1e_minus_62, "1" + "0" * 64 + "%"),
+    ):
+        tiny_payload = _central_fixture(
+            used_tib="1",
+            effective_total_tib=tiny_limit,
+            observed_soft_limit_tib=tiny_limit,
+            observed_hard_limit_tib=None,
+            used_inodes=0,
+        )
+        summary = StorageQuotaSummary.from_payload(
+            tiny_payload, workspace_key="personal:user-1", site_id="site-a", request_id="hp-tiny"
+        )
+        rendered_tiny = render_storage_quota_summary(summary)
+        assert f"Warning: space (bytes) at {expected_pct} of soft quota (1 TiB / {tiny_limit} TiB)" in rendered_tiny
+
+        with _server(tiny_payload) as (origin, _):
+            out, err = StringIO(), StringIO()
+            rc = main(
+                ["storage", "quota-summary", "--site", "site-a", "--base-url", origin, "--workspace-key", "personal:user-1"],
+                environ=_env(tmp_path),
+                stdout=out,
+                stderr=err,
+            )
+        assert rc == 0 and not err.getvalue() and json.loads(out.getvalue()) == tiny_payload
+
+
 def test_central_summary_and_gateway_native_quota_identify_provenance_and_handle_missing_or_stale_data(
     tmp_path: Path,
 ) -> None:
