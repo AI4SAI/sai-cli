@@ -116,10 +116,12 @@ sai storage directories --site site-a --example conda --format table
 ```
 
 The example uses the canonical `/org/<org>/share` path returned for your account,
-shows how a maintainer publishes a versioned read-only Conda prefix and how
-members activate it directly, and keeps package caches (`$HOME/.conda/pkgs`,
-`$HOME/.cache/pip`) and user writes in personal storage. Users without access to
-an organization share are not offered that directory.
+shows how a maintainer publishes a copied (`conda create --copy`) versioned
+read-only Conda prefix inheriting the share's group without hard-linking personal
+cache files, and shows how members activate it directly while keeping package
+caches (`$HOME/.conda/pkgs`, `$HOME/.cache/pip`) and user writes in personal
+storage. Users without access to an organization share are not offered that
+directory.
 
 With the paired site-connection service, remote native reads also use your site
 choice to obtain its cluster and published gateway address:

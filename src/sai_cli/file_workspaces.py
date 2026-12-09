@@ -122,10 +122,13 @@ def render_directories(result: FileWorkspaces, *, args: Namespace | None = None,
     lines = [_line(row, [name_width-width(row[0])+len(row[0]), 10, 0]) for row in rows]
     if not result.values["items"]:
         lines.append("No directories on this page.")
+    current_cursor = getattr(args, "cursor", None)
     if authorized_org_shares(result.values["items"]):
-        example_cmd = follow_up_command(
-            args, "storage", "directories", "--site", result.values["site_id"], "--example", "conda"
-        )
+        example_words = ["storage", "directories", "--site", result.values["site_id"], "--limit", str(limit)]
+        if current_cursor is not None:
+            example_words += ["--cursor", current_cursor]
+        example_words += ["--example", "conda"]
+        example_cmd = follow_up_command(args, *example_words)
         lines.append("Shared Conda example: " + _visible(example_cmd))
     if result.values["next_cursor"] is not None:
         command = follow_up_command(args, "storage", "directories", "--site", result.values["site_id"],
@@ -141,26 +144,28 @@ def render_shared_conda_example(
     next_cursor: str | None = None,
     args: Namespace | None = None,
     limit: int = 50,
+    explicit_page: bool = False,
 ) -> str:
     shares = authorized_org_shares(items)
     lines: list[str] = []
     if not shares:
-        if next_cursor is not None:
+        if explicit_page or next_cursor is not None:
             lines.append("No authorized organization share on this page.")
-            command = follow_up_command(
-                args,
-                "storage",
-                "directories",
-                "--site",
-                site_id,
-                "--limit",
-                str(limit),
-                "--cursor",
-                next_cursor,
-                "--example",
-                "conda",
-            )
-            lines.append("Next page: " + _visible(command))
+            if next_cursor is not None:
+                command = follow_up_command(
+                    args,
+                    "storage",
+                    "directories",
+                    "--site",
+                    site_id,
+                    "--limit",
+                    str(limit),
+                    "--cursor",
+                    next_cursor,
+                    "--example",
+                    "conda",
+                )
+                lines.append("Next page: " + _visible(command))
         else:
             lines.append("No authorized organization share is available at this site.")
         return "\n".join(lines) + "\n"
@@ -169,13 +174,15 @@ def render_shared_conda_example(
         if index > 0:
             lines.append("")
         clean_path = _visible(share["path"].rstrip("/"))
+        conda_root = shlex.quote(f"{clean_path}/conda")
+        envs_root = shlex.quote(f"{clean_path}/conda/envs")
         env_prefix = f"{clean_path}/conda/envs/app-v1"
         quoted_env = shlex.quote(env_prefix)
         quoted_py = shlex.quote(f"{env_prefix}/bin/python")
         can_write = share["role"] == "write" and share["actions"]["edit"]["allowed"]
         access = "Read/write" if can_write else "Read (requires a share maintainer with write access to publish)"
         maintainer_heading = (
-            "Maintainer (publish a read-only versioned environment):"
+            "Maintainer (publish a copied read-only version inheriting the share group):"
             if can_write
             else f"Maintainer (requires write access to {clean_path}):"
         )
@@ -184,7 +191,8 @@ def render_shared_conda_example(
                 f"Shared Conda workflow · {_visible(share['label'])} ({clean_path}) · access: {access}",
                 maintainer_heading,
                 '  export CONDA_PKGS_DIRS="$HOME/.conda/pkgs" PIP_CACHE_DIR="$HOME/.cache/pip"',
-                f"  conda create --yes --override-channels -c conda-forge --prefix {quoted_env} python=3.11",
+                f"  mkdir -p {envs_root} && chmod u+rwx,g+rx,g-w,o-rwx {conda_root} {envs_root}",
+                f"  conda create --yes --copy --override-channels -c conda-forge --prefix {quoted_env} python=3.11",
                 f"  {quoted_py} -m compileall -q {quoted_env}",
                 f"  chmod -R u+rX,g+rX,a-w,o-rwx {quoted_env}",
                 "Member (activate by canonical path; caches and user writes stay personal):",
@@ -195,8 +203,9 @@ def render_shared_conda_example(
         )
 
     lines.append(
-        "Keep package caches ($HOME/.conda/pkgs, $HOME/.cache/pip), --user installs ($HOME/.local) "
-        "and job outputs in your writable personal or project directory, not in the shared prefix."
+        "Use --copy so sealing the shared prefix never alters personal cache inodes or drops the share group; "
+        "keep package caches ($HOME/.conda/pkgs, $HOME/.cache/pip), --user installs ($HOME/.local) "
+        "and job outputs in your writable personal or project directory."
     )
     if next_cursor is not None:
         command = follow_up_command(

@@ -412,7 +412,7 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     _add_format_argument(directories)
     _operation(directories, source="portal", scopes=("sai.ssh.mounts.read",),
                notes=("Directory metadata and current permissions; actions do not establish funding or execution readiness.",
-                      "Use --example conda --format table to render a versioned read-only Conda workflow for authorized org_share roots while keeping caches and writable files in personal storage."))
+                      "Use --example conda --format table to render a versioned read-only Conda workflow (with conda create --copy) for authorized org_share roots while keeping caches and writable files in personal storage."))
     local_quota = storage_commands.add_parser("local-quota", help="read this path's native Lustre project quota without Portal login")
     local_quota.add_argument("path", nargs="?", default=".", help="local file or directory (default: current directory)")
     local_quota.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="native read deadline in seconds (default: 10)")
@@ -1125,7 +1125,8 @@ def main(
                         next_cursor = page.values["next_cursor"]
                         pages += 1
                     output.write(render_shared_conda_example(
-                        collected, site_id=settings.site_id, next_cursor=next_cursor, args=args, limit=args.limit))
+                        collected, site_id=settings.site_id, next_cursor=next_cursor,
+                        args=args, limit=args.limit, explicit_page=args.cursor is not None))
                     return 0
                 output.write(render_json(result.as_dict()) if output_format == "json" else
                     render_directories(result, args=args, limit=args.limit))
