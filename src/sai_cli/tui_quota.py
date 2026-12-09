@@ -5,6 +5,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .local_quota import LocalQuota, _path_text, _size
+from .quota_warnings import evaluate_native_quota_item, render_warning_line
 
 
 def quota_view(result: LocalQuota, *, language: str) -> Group:
@@ -23,4 +24,8 @@ def quota_view(result: LocalQuota, *, language: str) -> Group:
             count += "*" if value["native_usage_markers"]["inodes"] else ""
         table.add_row(labels[index], size, count)
     table.add_row("宽限期" if chinese else "Grace", value["block_grace"]["raw"], value["inode_grace"]["raw"])
-    return Group(Text(_path_text(value["path"])), table)
+    warnings = [
+        Text(render_warning_line(warning, language=language), style="bold yellow")
+        for warning in evaluate_native_quota_item(value, source=value["source"], size_formatter=_size)
+    ]
+    return Group(Text(_path_text(value["path"])), table, *warnings)

@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from .errors import ConfigError, ContractError, ForbiddenError, NotFoundError, UnavailableError
 from .native_process import read_native_output
 from .native_values import local_options, native_environment, native_user
+from .quota_warnings import evaluate_native_quota_item, render_warning_line
 from .render import format_decimal
 from .render import _line
 
@@ -177,4 +178,6 @@ def render_local_quota(result: LocalQuota, *, width: int = 80) -> str:
     else:
         lines = [_line(headings, widths), "-" * (sum(widths) + 8), *(_line(cells, widths) for cells in rows)]
     lines.insert(0, f"Disk quotas for project {value['native_project_id']}: {_path_text(value['path'])}")
+    for warning in evaluate_native_quota_item(value, source=value["source"], size_formatter=_size):
+        lines.append(render_warning_line(warning))
     return "\n".join(lines) + "\n"
