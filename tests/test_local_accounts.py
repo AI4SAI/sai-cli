@@ -83,6 +83,9 @@ def test_submission_preview_matches_lua_policy_across_directories_and_explicit_o
         (f"/home/{user}/exp", None, f"private-{user}", "directory"),  # public-scan: allow-test-vector
         (f"/org/org-example/{user}/exp", None, "org-example", "directory"),
         ("/org/org-example/proj-study/run", None, "proj-study", "directory"),
+        ("/org/org-example/proj-study\n", None, "org-example", "directory"),
+        ("/org/org-example\n", None, default_acct, "default"),
+        (f"/home/{user}\n", None, default_acct, "default"),  # public-scan: allow-test-vector
         ("/var/scratch/unrecognized", None, default_acct, "default"),
         (f"/home/{user}/workdir_org-example/run", None, default_acct, "default"),  # public-scan: allow-test-vector
         ("/org/org-example/proj-study/run", "proj-study", "proj-study", "explicit"),
@@ -107,7 +110,10 @@ def test_submission_preview_matches_lua_policy_across_directories_and_explicit_o
         assert code == 0 and not err
         assert f"Expected account (preview): {expected_account}" in table
         assert (expected_source if expected_source != "default" else "Slurm default") in table
-        assert "Preview only; Slurm authorizes and records the job account at submission." in table
+        assert (
+            "Preview only (script #SBATCH directives are not inspected); "
+            "Slurm authorizes and records the job account at submission."
+        ) in table
 
         # Verify exact agreement with the controller job_submit.lua record & user_msg on stderr.
         prefix = json.dumps("计费账户：" + expected_account + "（", ensure_ascii=False)
@@ -179,3 +185,87 @@ def test_submission_preview_keeps_unavailable_default_lookup_unknown_and_support
     assert invoke(env, "account", "preview", "--site", "site-a")[0] == 2
     assert invoke(env, "account", "preview", "-A", "bad,account")[0] == 2
     assert invoke(env, "account", "preview", "-A", "bad\x1baccount")[0] == 2
+
+
+def test_submission_preview_honors_sbatch_account_precedence_and_does_not_block_settled_choices(
+    tree_client, tmp_path
+):
+    import sys
+    import time
+
+    env, _, _ = tree_client
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    env["TREE_ROWS"] = f"cluster-a|org-default|{user}||/org-default/0-{user}/\n"
+
+    # 1. SBATCH_ACCOUNT overrides directory inference and native default (was previously misreported as directory).
+    with_env = {**env, "SBATCH_ACCOUNT": "org-env"}
+    code, raw, err = invoke(with_env, "account", "preview", "-D", "/org/org-example/proj-study")
+    assert code == 0 and not err
+    parsed = json.loads(raw)
+    assert parsed["selected_account"] == "org-env"
+    assert parsed["selection_source"] == "explicit"
+    assert parsed["explicit_account"] == "org-env"
+    assert parsed["explicit_source"] == "SBATCH_ACCOUNT"
+    assert parsed["directory_account"] == "proj-study"
+    assert parsed["default_account"] == "org-default"
+
+    code, table, err = invoke(with_env, "account", "preview", "-D", "/org/org-example/proj-study", "--format", "table")
+    assert code == 0 and not err
+    assert "Expected account (preview): org-env" in table
+    assert "Selection source: explicit (SBATCH_ACCOUNT; overrides directory proj-study)" in table
+    assert "Explicit account: org-env (SBATCH_ACCOUNT)" in table
+    assert "script #SBATCH directives are not inspected" in table
+
+    # 2. Command-line -A overrides SBATCH_ACCOUNT (including malformed SBATCH_ACCOUNT).
+    code, raw, err = invoke(
+        {**env, "SBATCH_ACCOUNT": "bad,env"},
+        "account",
+        "preview",
+        "-D",
+        "/org/org-example/proj-study",
+        "-A",
+        "proj-cli",
+    )
+    assert code == 0 and not err
+    cli_parsed = json.loads(raw)
+    assert cli_parsed["selected_account"] == "proj-cli"
+    assert cli_parsed["explicit_source"] == "cli"
+
+    # 3. Empty SBATCH_ACCOUNT falls through to directory; malformed SBATCH_ACCOUNT without -A fails closed.
+    code, raw, err = invoke({**env, "SBATCH_ACCOUNT": ""}, "account", "preview", "-D", "/org/org-example/proj-study")
+    assert code == 0 and json.loads(raw)["selected_account"] == "proj-study"
+    assert invoke({**env, "SBATCH_ACCOUNT": "bad,env"}, "account", "preview", "-D", "/org/org-example/proj-study")[0] == 2
+
+    # 4. Already-settled explicit or directory choice does not block for the 10s default timeout when sacctmgr stalls.
+    slow_bin = tmp_path / "slow-bin"
+    slow_bin.mkdir()
+    (slow_bin / "scontrol").write_text(
+        f"#!{sys.executable}\nimport json\nprint(json.dumps({{'errors':[],'warnings':[],'meta':{{'slurm':{{'cluster':'cluster-a'}}}}}}))\n",
+        encoding="utf-8",
+    )
+    (slow_bin / "sacctmgr").write_text(f"#!{sys.executable}\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+    (slow_bin / "scontrol").chmod(0o755)
+    (slow_bin / "sacctmgr").chmod(0o755)
+    slow_env = {"PATH": str(slow_bin)}
+
+    t0 = time.monotonic()
+    code, raw, err = invoke(slow_env, "account", "preview", "-D", "/org/org-example/proj-study")
+    elapsed_dir = time.monotonic() - t0
+    assert code == 0 and not err and elapsed_dir < 1.8
+    settled_dir = json.loads(raw)
+    assert settled_dir["selected_account"] == "proj-study" and settled_dir["selection_source"] == "directory"
+    assert settled_dir["default_account"] is None and settled_dir["default_account_state"] == "unknown"
+
+    t1 = time.monotonic()
+    code, table, err = invoke(
+        {**slow_env, "SBATCH_ACCOUNT": "org-env"},
+        "account",
+        "preview",
+        "-D",
+        "/org/org-example/proj-study",
+        "--format",
+        "table",
+    )
+    elapsed_exp = time.monotonic() - t1
+    assert code == 0 and not err and elapsed_exp < 1.8
+    assert "Selection source: explicit (SBATCH_ACCOUNT; overrides directory proj-study)" in table

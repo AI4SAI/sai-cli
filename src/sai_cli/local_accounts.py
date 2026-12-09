@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 import re
+import shutil
 import time
 from typing import Any
 
@@ -24,6 +25,7 @@ from .native_values import (
 )
 
 _PATH_TOKEN = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_SETTLED_DEFAULT_LOOKUP_SECONDS = 0.75
 
 
 def _work_dir_components(path: str) -> list[str] | None:
@@ -84,7 +86,7 @@ def select_submission_account(
     return None, "none"
 
 
-def _clean_explicit_account(value: str | None) -> str | None:
+def _clean_explicit_account(value: str | None, *, label: str = "--account") -> str | None:
     if value is None:
         return None
     if (
@@ -93,8 +95,20 @@ def _clean_explicit_account(value: str | None) -> str | None:
         or len(value) > 64
         or any(char.isspace() or char in ",/|" or ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
     ):
-        raise ConfigError("--account must be a single valid Slurm account name")
+        raise ConfigError(f"{label} must be a single valid Slurm account name")
     return value
+
+
+def _resolve_explicit_account(
+    cli_account: str | None, environ: Mapping[str, str]
+) -> tuple[str | None, str | None]:
+    """Follow sbatch precedence: command-line -A/--account > non-empty SBATCH_ACCOUNT."""
+    if cli_account is not None:
+        return _clean_explicit_account(cli_account, label="--account"), "cli"
+    env_account = environ.get("SBATCH_ACCOUNT")
+    if env_account:
+        return _clean_explicit_account(env_account, label="SBATCH_ACCOUNT"), "SBATCH_ACCOUNT"
+    return None, None
 
 
 def _effective_work_dir(chdir: str | None) -> str:
@@ -116,6 +130,10 @@ def _read_default_account(
         for key, value in native_environment(environ, filter_prefix="SQUEUE_").items()
         if not key.startswith(("SACCTMGR_", "SCONTROL_", "SBATCH_", "SALLOC_", "SRUN_", "SLURM_ACCOUNT"))
     }
+    search_path = clean_env.get("PATH", "")
+    if not shutil.which("scontrol", path=search_path) or not shutil.which("sacctmgr", path=search_path):
+        return None, None, "unknown"
+
     deadline = time.monotonic() + timeout
     cluster: str | None = None
     try:
@@ -219,11 +237,16 @@ def read_submission_account_preview(
     user = native_user()
     if not user or native_text(user) != user or any(char in user for char in ",/|"):
         raise invalid_native()
-    explicit = _clean_explicit_account(getattr(args, "account", None))
+    explicit, explicit_source = _resolve_explicit_account(getattr(args, "account", None), environ)
     work_dir = _effective_work_dir(getattr(args, "chdir", None))
     directory_account = inferred_directory_account(work_dir, user)
+    lookup_timeout = (
+        min(timeout, _SETTLED_DEFAULT_LOOKUP_SECONDS)
+        if (explicit is not None or directory_account is not None)
+        else timeout
+    )
     cluster, default_account, default_state = _read_default_account(
-        user=user, environ=environ, timeout=timeout
+        user=user, environ=environ, timeout=lookup_timeout
     )
     selected, source = select_submission_account(
         explicit_account=explicit,
@@ -242,6 +265,7 @@ def read_submission_account_preview(
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "work_dir": work_dir,
             "explicit_account": explicit,
+            "explicit_source": explicit_source,
             "directory_account": directory_account,
             "default_account": default_account,
             "default_account_state": default_state,
@@ -256,17 +280,20 @@ def render_submission_account_preview(result: SubmissionAccountPreview) -> str:
     work_dir = _path_text(value["work_dir"])
     selected = value["selected_account"]
     source = value["selection_source"]
+    explicit_origin = (
+        "SBATCH_ACCOUNT" if value.get("explicit_source") == "SBATCH_ACCOUNT" else "-A/--account"
+    )
     directory_account = value["directory_account"]
     default_account = value["default_account"]
     default_state = value["default_account_state"]
 
     if source == "explicit":
         if directory_account is None:
-            source_detail = "explicit (-A/--account; directory unresolved)"
+            source_detail = f"explicit ({explicit_origin}; directory unresolved)"
         elif directory_account == selected:
-            source_detail = f"explicit (-A/--account; matches directory {directory_account})"
+            source_detail = f"explicit ({explicit_origin}; matches directory {directory_account})"
         else:
-            source_detail = f"explicit (-A/--account; overrides directory {directory_account})"
+            source_detail = f"explicit ({explicit_origin}; overrides directory {directory_account})"
     elif source == "directory":
         if default_account and default_account != selected:
             source_detail = f"directory ({work_dir}; Slurm default is {default_account})"
@@ -291,6 +318,9 @@ def render_submission_account_preview(result: SubmissionAccountPreview) -> str:
         f"Slurm default account: {default_display}",
     ]
     if value["explicit_account"] is not None:
-        lines.insert(2, f"Explicit account: {value['explicit_account']}")
-    lines.append("Preview only; Slurm authorizes and records the job account at submission.")
+        lines.insert(2, f"Explicit account: {value['explicit_account']} ({explicit_origin})")
+    lines.append(
+        "Preview only (script #SBATCH directives are not inspected); "
+        "Slurm authorizes and records the job account at submission."
+    )
     return "\n".join(lines) + "\n"

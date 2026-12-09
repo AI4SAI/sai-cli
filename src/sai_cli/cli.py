@@ -256,8 +256,8 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     preview_account.add_argument("-D", "--chdir", help="effective submission working directory (default: current directory)")
     _add_format_argument(preview_account)
     _operation(preview_account, source="native", site=False, executables=("scontrol", "sacctmgr"),
-               notes=("Preview only; Slurm associations authorize and record the final job account at submission.",
-                      "Precedence: explicit -A/--account, effective working directory, then Slurm default; an unavailable default lookup remains unknown."))
+               notes=("Preview only; script #SBATCH directives are not inspected, and Slurm associations authorize and record the final job account at submission.",
+                      "Precedence: command-line -A/--account, SBATCH_ACCOUNT environment variable, effective working directory, then Slurm default; an unavailable default lookup remains unknown."))
     defaults = account_commands.add_parser("defaults", help="show allowed accounts and site application receipts")
     _add_connection_arguments(defaults, suppress_defaults=True)
     _add_format_argument(defaults)

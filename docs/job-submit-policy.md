@@ -102,9 +102,11 @@ When a GPU TRES is requested, the submit hook applies these rules:
 For all submissions, retain an explicit account; otherwise select the account
 from canonical `work_dir`, then the Slurm default. Explain the selected account
 and its selection source on accepted submissions, and reject when no account is
-available. `sai account preview` evaluates the same precedence locally before
-submission, keeping unavailable native default lookups unknown and marking the
-result as a preview distinct from Slurm's recorded job account.
+available. `sai account preview` evaluates `sbatch` precedence locally before
+submission (`-A`/`--account`, `SBATCH_ACCOUNT`, effective working directory,
+then native Slurm default; script `#SBATCH` headers are not parsed), keeping
+unavailable native default lookups unknown and marking the result as a preview
+distinct from Slurm's recorded job account.
 
 CPU-only jobs are not affected by the CPU or memory override checks. The first
 version deliberately does not reject `--mincpus`, topology fields,
