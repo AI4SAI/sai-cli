@@ -101,12 +101,25 @@ backend is installed on the target host, `import` exits with an actionable insta
 
 ## Backup and Rollback
 
-Every `import --apply` snapshots target databases and overwritten files under
-`<codex-home>/migration-backups/<timestamp>-<id>/` with a `journal.json` manifest and prints
-the exact recovery command:
+Every `import --apply` acquires an exclusive lock, writes an atomic write-ahead `journal.json`
+under `<codex-home>/migration-backups/<timestamp>-<id>/` **before** modifying any target file or
+database, and merges incrementally inside SQLite `BEGIN IMMEDIATE` transactions so concurrent
+target sessions are never overwritten.
+
+If an import is interrupted mid-way, either roll back its saved backup directory directly or
+re-run `import --apply` (which automatically recovers any incomplete prior journal before
+applying cleanly, leaving zero orphaned files or rows).
 
 ```bash
 sai migrate codex rollback <backup-dir>
 # or standalone:
 python3 codex_migrate.py rollback <backup-dir>
 ```
+
+Rollback is surgical and drift-safe: threads created on the server after migration, migrated
+threads that the user subsequently continued or renamed, and edited files or active projects are
+preserved intact and reported explicitly rather than overwritten.
+
+When re-importing an updated export from the same source whose threads gained newer turns,
+`import` detects content/turn differences instead of skipping them as identical (reporting them
+in `thread_conflicts`; pass `--update-existing` to safely fast-forward unmodified target threads).

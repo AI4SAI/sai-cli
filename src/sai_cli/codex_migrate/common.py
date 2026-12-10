@@ -1,12 +1,14 @@
-"""Shared constants, cross-platform path/safety helpers, Zstd codec, and SQLite utilities.
+"""Shared constants, cross-platform path/safety helpers, Zstd codec, locking, and SQLite utilities.
 
 Python 3.9+ standard library only. Apache-2.0 License.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
+import json
 import os
 import platform
 import re
@@ -14,14 +16,17 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import time
 import zipfile
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import Any
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 BUNDLE_SCHEMA = "sai-codex-migration-bundle/v1"
 CATALOG_SCHEMA = "sai-research-data-catalog/v1"
-JOURNAL_SCHEMA = "sai-codex-migration-journal/v1"
+JOURNAL_SCHEMA = "sai-codex-migration-journal/v2"
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 DEFAULT_CHUNK_MB = 48
@@ -43,7 +48,7 @@ EXCL_TOP_OFFICIAL = {"plugins", "packages"}
 EXCL_TOP_RUNTIME = {
     "log", "tmp", ".tmp", "shell_snapshots", "rollout-migrations", "recovery",
     "worktrees", "app-server-control", "app-server-daemon", "thread-writer-locks",
-    "tui-thread-reference-capabilities", "migration-backups",
+    "tui-thread-reference-capabilities", "migration-backups", ".sai-migrate.lock",
 }
 SKIP_WALK_DIRS = {".git", "node_modules", "__pycache__"}
 STORED_EXTS = {".zst", ".zip", ".gz", ".xz", ".bz2", ".png", ".jpg", ".jpeg", ".webp", ".pdf", ".mp4"}
@@ -58,12 +63,13 @@ EXCL_SYS_TABLES = {"_sqlx_migrations", "sqlite_sequence"}
 
 
 class MigrationError(RuntimeError):
-    """Actionable migration error carrying a machine-readable code."""
+    """Actionable migration error carrying a machine-readable code and optional backup_dir."""
 
-    def __init__(self, message: str, *, code: str = "migration_failed") -> None:
+    def __init__(self, message: str, *, code: str = "migration_failed", backup_dir: str | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.backup_dir = backup_dir
 
 
 def utc_now_iso() -> str:
@@ -125,6 +131,131 @@ def is_link_or_reparse(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def assert_safe_rel_path(raw: str, *, code: str = "unsafe_path") -> PurePosixPath:
+    if not raw or raw.startswith(("/", "\\")) or "\x00" in raw or "\\" in raw or WIN_DRIVE_RE.match(raw):
+        raise MigrationError(f"Unsafe relative path: {raw!r}", code=code)
+    posix = PurePosixPath(raw)
+    if not posix.parts or any(part in {"", ".", ".."} for part in posix.parts):
+        raise MigrationError(f"Relative path escapes root: {raw!r}", code=code)
+    return posix
+
+
+def assert_path_within_roots(path: Path, allowed_roots: Sequence[Path], *, code: str = "unsafe_path") -> Path:
+    """Ensure path stays strictly within allowed_roots with zero symlink/reparse components."""
+    expanded = path.expanduser()
+    if not expanded.is_absolute():
+        raise MigrationError(f"Expected absolute target path: {path}", code=code)
+    if ".." in expanded.parts:
+        raise MigrationError(f"Target path contains traversal segments: {path}", code=code)
+
+    matched_root: Path | None = None
+    for root in allowed_roots:
+        r_abs = root.expanduser().resolve()
+        # Check prefix lexically first (before resolving potential symlink leaf), then verify components.
+        try:
+            rel_parts = expanded.relative_to(root.expanduser()).parts
+            matched_root = root.expanduser()
+            break
+        except ValueError:
+            try:
+                rel_parts = expanded.relative_to(r_abs).parts
+                matched_root = r_abs
+                break
+            except ValueError:
+                continue
+
+    if matched_root is None:
+        raise MigrationError(f"Path outside authorized migration roots: {path}", code=code)
+
+    if matched_root.exists() and is_link_or_reparse(matched_root):
+        raise MigrationError(f"Authorized root is a symlink/junction: {matched_root}", code=code)
+
+    cur = matched_root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.exists() or os.path.lexists(cur):
+            if is_link_or_reparse(cur):
+                raise MigrationError(f"Refusing to traverse symlink/junction path: {cur}", code=code)
+
+    resolved_root = matched_root.resolve()
+    resolved_target = expanded.resolve()
+    if not resolved_target.is_relative_to(resolved_root):
+        raise MigrationError(f"Resolved path escapes authorized root: {path}", code=code)
+    return resolved_target
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    write_bytes_atomic(path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+@contextlib.contextmanager
+def acquire_migration_lock(lock_path: Path, timeout_seconds: float = 30.0) -> Iterator[None]:
+    """Cross-platform exclusive lock serializing live target mutations and rollbacks."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(lock_path) and is_link_or_reparse(lock_path):
+        raise MigrationError(f"Migration lock path is a symlink: {lock_path}", code="unsafe_path")
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+
+    if fcntl is not None:
+        fh = lock_path.open("a+b")
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise MigrationError(f"Timed out acquiring migration lock: {lock_path}", code="lock_timeout") from None
+                    time.sleep(0.05)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+        return
+
+    # Windows fallback using exclusive lock file creation
+    deadline = time.monotonic() + timeout_seconds
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise MigrationError(f"Timed out acquiring migration lock: {lock_path}", code="lock_timeout") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        lock_path.unlink(missing_ok=True)
+
+
 def is_credential_name(name: str) -> bool:
     low = name.lower()
     return (
@@ -159,10 +290,13 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 
 def ensure_safe_zip_member(name: str, info: zipfile.ZipInfo) -> PurePosixPath:
-    if name.startswith(("/", "\\")) or "\x00" in name or WIN_DRIVE_RE.match(name):
+    if not name or name.startswith(("/", "\\")) or "\x00" in name or "\\" in name or WIN_DRIVE_RE.match(name):
         raise MigrationError(f"Unsafe archive member path: {name!r}", code="unsafe_bundle")
-    posix = PurePosixPath(name)
-    if ".." in posix.parts:
+    trimmed = name.rstrip("/") if info.is_dir() else name
+    if not trimmed:
+        raise MigrationError(f"Unsafe archive directory member: {name!r}", code="unsafe_bundle")
+    posix = PurePosixPath(trimmed)
+    if any(part in {"", ".", ".."} for part in posix.parts):
         raise MigrationError(f"Archive member escapes staging root: {name!r}", code="unsafe_bundle")
     mode = info.external_attr >> 16
     if mode and stat.S_ISLNK(mode):
@@ -212,6 +346,12 @@ def table_names(conn: sqlite3.Connection) -> list[str]:
 
 def table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+
+
+def table_pk_columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    rows = [r for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall() if r[5] > 0]
+    rows.sort(key=lambda r: r[5])
+    return [r[1] for r in rows]
 
 
 def default_codex_home() -> Path:

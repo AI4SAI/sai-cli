@@ -21,9 +21,11 @@ from .common import (
     DEFAULT_JOBS,
     TOOL_VERSION,
     MigrationError,
+    assert_safe_rel_path,
     classify_sqlite_db,
     default_agents_skills_dir,
     default_codex_home,
+    ensure_safe_zip_member,
     is_link_or_reparse,
     is_windows_path,
     open_sqlite_readonly,
@@ -42,7 +44,7 @@ from .transfer import (
     upload_bundle,
 )
 
-_STANDALONE_MODULES = ("common", "export", "transfer", "catalog", "rollout", "importer", "verify")
+_STANDALONE_MODULES = ("common", "catalog", "rollout", "export", "transfer", "journal", "importer", "verify")
 
 
 def build_standalone_script() -> str:
@@ -99,7 +101,10 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
             if "thread_history_projection_state" in tables:
                 for sid, next_bo, _ in conn.execute("SELECT thread_id, next_rollout_byte_offset, next_rollout_ordinal FROM thread_history_projection_state"):
                     p = seg_files.get(str(sid).lower())
-                    if p and p.suffix == ".jsonl":
+                    if p is None:
+                        counts["missing_rollouts"] += 1
+                        issues.append(f"Projection references missing segment file: {sid}")
+                    elif p.suffix == ".jsonl":
                         sz = p.stat().st_size
                         bad = next_bo < 0 or next_bo > sz
                         if not bad and next_bo < sz:
@@ -112,7 +117,11 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
             if "thread_turns" in tables and {"thread_id", "rollout_byte_offset", "rollout_end_byte_offset"}.issubset(table_columns(conn, "thread_turns")):
                 for sid, s_bo, e_bo in conn.execute("SELECT thread_id, rollout_byte_offset, rollout_end_byte_offset FROM thread_turns"):
                     p = seg_files.get(str(sid).lower())
-                    if not (p and p.suffix == ".jsonl"):
+                    if p is None:
+                        counts["missing_rollouts"] += 1
+                        issues.append(f"Turn references missing segment file: {sid}")
+                        continue
+                    if p.suffix != ".jsonl":
                         continue
                     sz = p.stat().st_size
                     if s_bo is not None:
@@ -141,8 +150,12 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
             continue
         _, _, hb = decode_segment_header(p)
         if hb and isinstance(hb.get("thread_id"), str) and isinstance(hb.get("end_byte_offset"), int):
-            parent_p = seg_files.get(hb["thread_id"].lower())
-            if parent_p and parent_p.suffix == ".jsonl":
+            parent_sid = hb["thread_id"].lower()
+            parent_p = seg_files.get(parent_sid)
+            if parent_p is None:
+                counts["missing_rollouts"] += 1
+                issues.append(f"Segment {sid} history_base references missing parent segment: {parent_sid}")
+            elif parent_p.suffix == ".jsonl":
                 psz, ebo = parent_p.stat().st_size, hb["end_byte_offset"]
                 if ebo < 0 or ebo > psz:
                     counts["history_base_offset_mismatches"] += 1
@@ -160,6 +173,111 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
                             issues.append(f"Segment {sid} history_base offset is not valid JSON")
 
 
+def _verify_against_bundle(
+    *,
+    bundle_path: Path,
+    codex_dst: Path,
+    agents_dst: Path,
+    dbs: dict[str, Path],
+    target_tids: set[str],
+    target_pids: set[str],
+    target_edges: set[tuple[str, str]],
+    seg_files: dict[str, Path],
+    issues: list[str],
+) -> dict[str, int]:
+    bpath = bundle_path.expanduser()
+    if not bpath.is_file() or is_link_or_reparse(bpath):
+        raise MigrationError(f"Bundle not found for verification: {bpath}", code="bundle_not_found")
+    missing = {
+        "missing_databases": 0, "missing_threads": 0, "missing_projects": 0,
+        "missing_spawn_edges": 0, "missing_segments": 0, "missing_turns": 0,
+        "missing_projections": 0, "missing_db_memories": 0, "missing_goals": 0,
+        "missing_assets": 0,
+    }
+    with zipfile.ZipFile(bpath, "r") as zf:
+        for info in zf.infolist():
+            ensure_safe_zip_member(info.filename, info)
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        bundle_dbs: dict[str, str] = manifest.get("databases", {})
+
+        with tempfile.TemporaryDirectory(prefix="sai-codex-verify-") as tmpdir:
+            tdir = Path(tmpdir)
+            for kind, db_name in bundle_dbs.items():
+                assert_safe_rel_path(db_name, code="unsafe_bundle")
+                if kind not in dbs:
+                    missing["missing_databases"] += 1
+                    issues.append(f"Target is missing migrated SQLite database class '{kind}' ({db_name})")
+                    continue
+                sdb = tdir / db_name
+                sdb.write_bytes(zf.read(f"codex/{db_name}"))
+                sconn = open_sqlite_readonly(sdb)
+                dconn = open_sqlite_readonly(dbs[kind])
+                try:
+                    stables = set(table_names(sconn))
+                    dtables = set(table_names(dconn))
+                    if kind == "state":
+                        if "threads" in stables:
+                            for (tid,) in sconn.execute("SELECT id FROM threads"):
+                                if tid.lower() not in target_tids:
+                                    missing["missing_threads"] += 1
+                                    issues.append(f"Source thread missing in target: {tid}")
+                        if "projects" in stables:
+                            for (pid,) in sconn.execute("SELECT id FROM projects"):
+                                if pid not in target_pids:
+                                    missing["missing_projects"] += 1
+                                    issues.append(f"Source project missing in target: {pid}")
+                        if "thread_spawn_edges" in stables:
+                            for p_id, c_id in sconn.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"):
+                                if (p_id.lower(), c_id.lower()) not in target_edges:
+                                    missing["missing_spawn_edges"] += 1
+                                    issues.append(f"Source spawn edge missing in target: {p_id} -> {c_id}")
+                    elif kind == "thread_history":
+                        if "thread_turns" in stables:
+                            dst_turns = {(str(r[0]).lower(), str(r[1])) for r in dconn.execute("SELECT thread_id, turn_id FROM thread_turns")} if "thread_turns" in dtables else set()
+                            for sid, turn_id in sconn.execute("SELECT thread_id, turn_id FROM thread_turns"):
+                                if (str(sid).lower(), str(turn_id)) not in dst_turns:
+                                    missing["missing_turns"] += 1
+                                    issues.append(f"Source turn missing in target thread_history: {sid}/{turn_id}")
+                        if "thread_history_projection_state" in stables:
+                            dst_proj = {str(r[0]).lower() for r in dconn.execute("SELECT thread_id FROM thread_history_projection_state")} if "thread_history_projection_state" in dtables else set()
+                            for (sid,) in sconn.execute("SELECT thread_id FROM thread_history_projection_state"):
+                                if str(sid).lower() not in dst_proj:
+                                    missing["missing_projections"] += 1
+                                    issues.append(f"Source projection missing in target thread_history: {sid}")
+                    elif kind == "memories" and "stage1_outputs" in stables:
+                        dst_mem = {str(r[0]).lower() for r in dconn.execute("SELECT thread_id FROM stage1_outputs")} if "stage1_outputs" in dtables else set()
+                        for (tid,) in sconn.execute("SELECT thread_id FROM stage1_outputs"):
+                            if str(tid).lower() not in dst_mem:
+                                missing["missing_db_memories"] += 1
+                                issues.append(f"Source DB memory missing in target: {tid}")
+                    elif kind == "goals" and "thread_goals" in stables:
+                        dst_goals = {str(r[0]).lower() for r in dconn.execute("SELECT thread_id FROM thread_goals")} if "thread_goals" in dtables else set()
+                        for (tid,) in sconn.execute("SELECT thread_id FROM thread_goals"):
+                            if str(tid).lower() not in dst_goals:
+                                missing["missing_goals"] += 1
+                                issues.append(f"Source goal missing in target: {tid}")
+                finally:
+                    dconn.close()
+                    sconn.close()
+
+        for fmeta in manifest.get("files", []):
+            scope, rel = fmeta["scope"], fmeta["rel_path"]
+            assert_safe_rel_path(rel, code="unsafe_bundle")
+            if scope == "codex" and rel.startswith(("sessions/", "archived_sessions/")) and rel.endswith((".jsonl", ".jsonl.zst")):
+                _, sid = parse_rollout_ids(Path(rel).name)
+                if sid and sid not in seg_files:
+                    missing["missing_segments"] += 1
+                    issues.append(f"Source rollout segment missing on target: {rel}")
+                continue
+            if scope == "codex" and (rel in {"session_index.jsonl", "history.jsonl"} or classify_sqlite_db(Path(rel).name)):
+                continue
+            dst_f = (codex_dst / rel) if scope == "codex" else (agents_dst / rel)
+            if not dst_f.is_file():
+                missing["missing_assets"] += 1
+                issues.append(f"Migrated asset missing on target: {rel}")
+    return missing
+
+
 def verify_codex(
     *,
     target_codex_home: Path | None = None,
@@ -167,7 +285,7 @@ def verify_codex(
     project_root: Path | None = None,
     bundle_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only verification of target SQLite DBs, rollouts, project tree, offsets & catalog."""
+    """Read-only verification of target SQLite DBs, rollouts, project tree, directories, offsets & catalog."""
     codex_dst = (target_codex_home or default_codex_home()).expanduser()
     agents_dst = (target_agents_skills_dir or default_agents_skills_dir()).expanduser()
     target_home = codex_dst.parent if target_codex_home else Path.home()
@@ -181,10 +299,13 @@ def verify_codex(
         "total_threads": 0, "root_threads": 0, "child_threads": 0, "archived_threads": 0,
         "projects": 0, "project_roots": 0, "threads_assigned_to_project": 0,
         "missing_rollouts": 0, "windows_project_roots": 0,
+        "missing_project_root_dirs": 0, "missing_cwd_dirs": 0,
         "projection_offset_mismatches": 0, "history_base_offset_mismatches": 0,
         "db_memories": 0, "memory_files": 0, "custom_skill_files": 0,
     }
     dbs = {k: p for p in sorted(codex_dst.iterdir()) if p.is_file() and (k := classify_sqlite_db(p.name))}
+    if "state" not in dbs:
+        issues.append(f"No state_*.sqlite database found in {codex_dst}")
 
     for kind, db_path in sorted(dbs.items()):
         conn = open_sqlite_readonly(db_path)
@@ -207,14 +328,18 @@ def verify_codex(
                     seg_files[sid] = p
 
     target_tids: set[str] = set()
+    target_pids: set[str] = set()
+    target_edges: set[tuple[str, str]] = set()
     if "state" in dbs:
         conn = open_sqlite_readonly(dbs["state"])
         conn.row_factory = sqlite3.Row
         try:
             st = set(table_names(conn))
+            if "thread_spawn_edges" in st:
+                target_edges = {(r[0].lower(), r[1].lower()) for r in conn.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")}
+            children = {c for _, c in target_edges}
             if "threads" in st:
-                children = {r[0].lower() for r in conn.execute("SELECT child_thread_id FROM thread_spawn_edges")} if "thread_spawn_edges" in st else set()
-                for row in conn.execute("SELECT id, rollout_path, archived, project_id FROM threads"):
+                for row in conn.execute("SELECT id, rollout_path, cwd, archived, project_id FROM threads"):
                     tid = row["id"].lower()
                     target_tids.add(tid)
                     counts["total_threads"] += 1
@@ -225,14 +350,22 @@ def verify_codex(
                     if not rp.is_file() and not Path(str(rp) + ".zst").is_file():
                         counts["missing_rollouts"] += 1
                         issues.append(f"Missing rollout file for thread {tid}: {rp}")
+                    cwd_val = row["cwd"] or ""
+                    if is_windows_path(cwd_val) or not Path(cwd_val).is_dir():
+                        counts["missing_cwd_dirs"] += 1
+                        issues.append(f"Thread {tid} cwd directory missing or unmapped: {cwd_val}")
             if "projects" in st:
-                counts["projects"] = conn.execute("SELECT count(*) FROM projects").fetchone()[0]
+                target_pids = {r[0] for r in conn.execute("SELECT id FROM projects")}
+                counts["projects"] = len(target_pids)
             if "project_roots" in st:
                 for row in conn.execute("SELECT project_id, path FROM project_roots"):
                     counts["project_roots"] += 1
                     if is_windows_path(row["path"]):
                         counts["windows_project_roots"] += 1
                         issues.append(f"Project {row['project_id']} still has Windows root: {row['path']}")
+                    elif not Path(row["path"]).is_dir():
+                        counts["missing_project_root_dirs"] += 1
+                        issues.append(f"Project {row['project_id']} root directory missing on disk: {row['path']}")
         finally:
             conn.close()
 
@@ -255,44 +388,34 @@ def verify_codex(
     if counts["projects"] > 0:
         if catalog_path.is_file():
             cat = json.loads(catalog_path.read_text(encoding="utf-8"))
-            catalog_projects = len(cat.get("projects", []))
-            for entry in cat.get("projects", []):
+            cat_entries = cat.get("projects", [])
+            catalog_projects = len(cat_entries)
+            cat_pids = {e.get("project_id") for e in cat_entries if isinstance(e, dict)}
+            for missing_pid in sorted(target_pids - cat_pids):
+                catalog_ok = False
+                issues.append(f"Project missing from distributed catalog: {missing_pid}")
+            for entry in cat_entries:
                 ws = Path(entry["cloud_workspace"])
                 if not ws.is_dir() or not (ws / "DATA-LOCATIONS.md").is_file():
                     catalog_ok = False
                     issues.append(f"Missing cloud workspace or DATA-LOCATIONS.md for {entry.get('name')}")
+                for troot in entry.get("target_roots", []):
+                    if not Path(troot).is_dir():
+                        catalog_ok = False
+                        issues.append(f"Missing mapped project root directory for {entry.get('name')}: {troot}")
         else:
             catalog_ok = False
             issues.append(f"Expected distributed data catalog missing: {catalog_path}")
 
-    bundle_check: dict[str, int] | None = None
-    if bundle_path is not None:
-        bpath = bundle_path.expanduser()
-        if not bpath.is_file():
-            raise MigrationError(f"Bundle not found for verification: {bpath}", code="bundle_not_found")
-        missing_threads = missing_assets = 0
-        with zipfile.ZipFile(bpath, "r") as zf:
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            if "state" in manifest.get("databases", {}):
-                with tempfile.TemporaryDirectory(prefix="sai-codex-verify-") as tmpdir:
-                    sdb = Path(tmpdir) / manifest["databases"]["state"]
-                    sdb.write_bytes(zf.read(f"codex/{manifest['databases']['state']}"))
-                    sconn = open_sqlite_readonly(sdb)
-                    try:
-                        for (tid,) in sconn.execute("SELECT id FROM threads"):
-                            if tid.lower() not in target_tids:
-                                missing_threads += 1
-                                issues.append(f"Source thread missing in target: {tid}")
-                    finally:
-                        sconn.close()
-            for fmeta in manifest.get("files", []):
-                scope, rel = fmeta["scope"], fmeta["rel_path"]
-                if scope == "codex" and (rel.startswith(("sessions/", "archived_sessions/")) or rel in {"session_index.jsonl", "history.jsonl"} or classify_sqlite_db(Path(rel).name)):
-                    continue
-                if not ((codex_dst / rel) if scope == "codex" else (agents_dst / rel)).is_file():
-                    missing_assets += 1
-                    issues.append(f"Migrated asset missing on target: {rel}")
-        bundle_check = {"missing_threads": missing_threads, "missing_assets": missing_assets}
+    bundle_check = (
+        _verify_against_bundle(
+            bundle_path=bundle_path, codex_dst=codex_dst, agents_dst=agents_dst, dbs=dbs,
+            target_tids=target_tids, target_pids=target_pids, target_edges=target_edges,
+            seg_files=seg_files, issues=issues,
+        )
+        if bundle_path is not None
+        else None
+    )
 
     return {
         "ok": len(issues) == 0, "action": "verify", "target_codex_home": str(codex_dst),
@@ -320,6 +443,7 @@ def run_end_to_end(
     jobs: int = DEFAULT_JOBS,
     chunk_bytes: int = DEFAULT_CHUNK_MB * 1024 * 1024,
     ssh_opts: Sequence[str] = (),
+    update_existing: bool = False,
     ssh_runner: SshRunner | None = None,
     progress_stream: Any = None,
 ) -> dict[str, Any]:
@@ -347,6 +471,8 @@ def run_end_to_end(
         remote_tool = s_out.decode("utf-8").strip().splitlines()[-1]
 
         imp_argv = ["python3", remote_tool, "import", upload_res["remote_path"], "--json", "--expected-sha256", export_res["bundle_sha256"], "--apply" if apply else "--preview"]
+        if update_existing:
+            imp_argv.append("--update-existing")
         for flag, val in (("--codex-home", remote_codex_home), ("--project-root", project_root), ("--provider", provider), ("--cloud-drive", cloud_drive), ("--source-device", device_label)):
             if val:
                 imp_argv.extend([flag, val])
@@ -410,14 +536,18 @@ def format_human_summary(result: dict[str, Any]) -> str:
             f"  Segments:  {result['segments_converted']} converted ({result['history_base_links']} history_base links)",
             f"  Messages:  {result['message_records_checked']} checked, {result['message_records_changed']} modified",
             f"  Projects:  {result['projects_planned']} planned, {result['restored_project_root_threads']} root / {result['restored_project_total_threads']} total threads restored ({result['unassigned_root_threads']} ungrouped)",
-            f"  Files:     {result['files_planned']} planned, {result['files_skipped_identical']} already present",
+            f"  Files:     {result['files_planned']} planned, {result['files_skipped_identical']} identical",
         ])
+        if result.get("threads_updated"):
+            lines.append(f"  Updated:   {len(result['threads_updated'])} fast-forwarded threads")
+        if result.get("thread_conflicts"):
+            lines.append(f"  Conflicts: {len(result['thread_conflicts'])} existing threads differ on source (pass --update-existing for safe fast-forwards)")
         if result.get("catalog_path"):
             lines.append(f"  Catalog:   {result['catalog_path']}")
         if result.get("backup_dir"):
             lines.extend([f"  Backup:    {result['backup_dir']}", f"  Rollback:  {result['rollback_command']}"])
         elif result.get("mode") == "preview":
-            lines.append("  Next step: re-run with --apply to write changes (an automatic backup is taken first).")
+            lines.append("  Next step: re-run with --apply to write changes (an automatic write-ahead backup is taken first).")
     elif action == "verify":
         c = result.get("counts", {})
         lines.extend([
@@ -431,8 +561,9 @@ def format_human_summary(result: dict[str, Any]) -> str:
     elif action == "rollback":
         lines.extend([
             f"Rollback completed from {result['backup_dir']}",
-            f"  Restored:  {result['restored_files']} files/databases",
-            f"  Removed:   {result['removed_files']} created files, {result['removed_dirs']} empty directories",
+            f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
+            f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
+            f"  Dirs:      {result['removed_dirs']} empty directories removed",
         ])
     elif action == "run":
         for key in ("export", "upload", "import", "verify"):
@@ -474,7 +605,7 @@ def add_codex_subparsers(subparsers: Any, *, include_json_flag: bool = True) -> 
     p_imp.add_argument("bundle", help="bundle .zip path")
     mg = p_imp.add_mutually_exclusive_group()
     mg.add_argument("--preview", action="store_true", help="dry-run validation and plan only (default)")
-    mg.add_argument("--apply", action="store_true", help="take automatic backup and apply migration")
+    mg.add_argument("--apply", action="store_true", help="take write-ahead backup and apply migration")
     p_imp.add_argument("--codex-home", help="target Codex directory (default: ~/.codex)")
     p_imp.add_argument("--agents-skills", help="target ~/.agents/skills directory")
     p_imp.add_argument("--project-root", help="cloud workspace root for restored projects (default: ~/research/projects)")
@@ -485,14 +616,15 @@ def add_codex_subparsers(subparsers: Any, *, include_json_flag: bool = True) -> 
     p_imp.add_argument("--cloud-drive", help="optional Windows cloud drive letter mapped to target home (e.g. Z:)")
     p_imp.add_argument("--source-device", help="override source device ID in distributed data catalog")
     p_imp.add_argument("--expected-sha256", help="verify bundle SHA-256 before import")
+    p_imp.add_argument("--update-existing", action="store_true", help="safely fast-forward unmodified target threads when source strictly adds newer turns")
 
     p_ver = _add("verify", "read-only post-import verification of SQLite integrity, project tree, offsets & catalog")
     p_ver.add_argument("--codex-home", help="target Codex directory (default: ~/.codex)")
     p_ver.add_argument("--agents-skills", help="target ~/.agents/skills directory")
     p_ver.add_argument("--project-root", help="cloud project root containing catalog.json")
-    p_ver.add_argument("--bundle", help="optional source bundle .zip for cross-checking threads and assets")
+    p_ver.add_argument("--bundle", help="optional source bundle .zip for cross-checking threads, DBs, and assets")
 
-    p_rb = _add("rollback", "restore pre-import backup and remove newly created files")
+    p_rb = _add("rollback", "surgically revert a migration while preserving post-migration user work")
     p_rb.add_argument("backup_dir", help="backup directory printed by import --apply")
 
     p_run = _add("run", "one-command end-to-end export, parallel upload, remote import, and verify")
@@ -514,6 +646,7 @@ def add_codex_subparsers(subparsers: Any, *, include_json_flag: bool = True) -> 
     p_run.add_argument("--jobs", "-j", type=int, default=DEFAULT_JOBS, help=f"parallel upload streams (default: {DEFAULT_JOBS})")
     p_run.add_argument("--chunk-mb", type=int, default=DEFAULT_CHUNK_MB, help=f"upload chunk size in MB (default: {DEFAULT_CHUNK_MB})")
     p_run.add_argument("--ssh-opt", action="append", default=[], help="extra ssh -o Option=Value (repeatable)")
+    p_run.add_argument("--update-existing", action="store_true", help="safely fast-forward unmodified target threads when source strictly adds newer turns")
 
     p_st = _add("export-standalone", "export a single zero-dependency Python 3.9+ codex_migrate.py file")
     p_st.add_argument("--output", "-o", default="codex_migrate.py", help="output standalone .py path")
@@ -529,13 +662,13 @@ def execute_action(action: str, args: argparse.Namespace, *, progress_stream: An
     if action == "upload":
         return upload_bundle(bundle_path=Path(args.bundle), target=args.target, remote_dir=args.remote_dir, jobs=args.jobs, chunk_bytes=args.chunk_mb * 1048576, ssh_opts=args.ssh_opt, expected_sha256=args.expected_sha256, progress_stream=progress_stream)
     if action == "import":
-        return import_codex(bundle_path=Path(args.bundle), apply=bool(args.apply), target_codex_home=_opt(args.codex_home), target_agents_skills_dir=_opt(args.agents_skills), project_root=_opt(args.project_root), fallback_cwd=_opt(args.fallback_cwd), provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, source_device=args.source_device, expected_sha256=args.expected_sha256)
+        return import_codex(bundle_path=Path(args.bundle), apply=bool(args.apply), target_codex_home=_opt(args.codex_home), target_agents_skills_dir=_opt(args.agents_skills), project_root=_opt(args.project_root), fallback_cwd=_opt(args.fallback_cwd), provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, source_device=args.source_device, expected_sha256=args.expected_sha256, update_existing=bool(getattr(args, "update_existing", False)))
     if action == "verify":
         return verify_codex(target_codex_home=_opt(args.codex_home), target_agents_skills_dir=_opt(args.agents_skills), project_root=_opt(args.project_root), bundle_path=_opt(args.bundle))
     if action == "rollback":
         return rollback_migration(Path(args.backup_dir))
     if action == "run":
-        return run_end_to_end(target=args.target, apply=bool(args.apply), codex_home=_opt(args.codex_home), agents_skills_dir=_opt(args.agents_skills), output_bundle=_opt(args.output), remote_dir=args.remote_dir, remote_codex_home=args.remote_codex_home, project_root=args.project_root, provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, device_label=args.device_label, jobs=args.jobs, chunk_bytes=args.chunk_mb * 1048576, ssh_opts=args.ssh_opt, progress_stream=progress_stream)
+        return run_end_to_end(target=args.target, apply=bool(args.apply), codex_home=_opt(args.codex_home), agents_skills_dir=_opt(args.agents_skills), output_bundle=_opt(args.output), remote_dir=args.remote_dir, remote_codex_home=args.remote_codex_home, project_root=args.project_root, provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, device_label=args.device_label, jobs=args.jobs, chunk_bytes=args.chunk_mb * 1048576, ssh_opts=args.ssh_opt, update_existing=bool(getattr(args, "update_existing", False)), progress_stream=progress_stream)
     if action == "export-standalone":
         out = Path(args.output).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -554,8 +687,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = execute_action(args.migrate_action, args, progress_stream=None if args.json else sys.stderr)
     except MigrationError as exc:
+        err_payload: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.backup_dir:
+            err_payload["backup_dir"] = exc.backup_dir
         if getattr(args, "json", False):
-            sys.stderr.write(json.dumps({"ok": False, "error": {"code": exc.code, "message": exc.message}}, ensure_ascii=False) + "\n")
+            sys.stderr.write(json.dumps({"ok": False, "error": err_payload}, ensure_ascii=False) + "\n")
         else:
             sys.stderr.write(f"ERROR [{exc.code}]: {exc.message}\n")
         return 1

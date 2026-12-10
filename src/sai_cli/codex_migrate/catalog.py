@@ -260,6 +260,7 @@ def build_distributed_catalog(
         entries.append({
             "project_id": plan.project_id, "name": plan.name, "position": plan.position,
             "cloud_workspace": plan.cloud_workspace,
+            "target_roots": list(plan.target_roots),
             **({"cloud_drive_view": plan.cloud_drive_view} if plan.cloud_drive_view else {}),
             "restored_root_threads": plan.restored_root_threads,
             "restored_total_threads": plan.restored_total_threads,

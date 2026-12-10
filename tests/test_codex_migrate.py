@@ -1127,3 +1127,541 @@ def test_standalone_build_script_and_cli_error_contract(tmp_path: Path) -> None:
     )
     assert code2 == 2 and json.loads(err2.getvalue())["error"]["code"] == "invalid_argument"
 
+
+# ---------------------------------------------------------------------------
+# Targeted end-to-end regressions for GPT v3 review findings
+# ---------------------------------------------------------------------------
+
+
+def _add_live_server_thread(
+    target_home: Path,
+    target_codex: Path,
+    *,
+    tid: str,
+    title: str,
+    cwd: str,
+    project_id: str | None = None,
+) -> Path:
+    rollout = target_codex / "sessions" / "2026" / "12" / "10" / f"rollout-2026-12-10T12-00-00-{tid}.jsonl"
+    spans, size = _write_jsonl_records(
+        rollout,
+        [
+            {"timestamp": "2026-12-10T12:00:00Z", "ordinal": 0, "type": "session_meta", "payload": {"id": tid, "session_id": tid, "cwd": cwd, "model_provider": "sai"}},
+            {"timestamp": "2026-12-10T12:00:01Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": title}]}},
+        ],
+    )
+    sconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    sconn.execute(
+        "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, archived, project_id) "
+        "VALUES (?, ?, 999, 1000, 'cli', 'sai', ?, ?, '{}', 'on-request', 0, ?)",
+        (tid, str(rollout), cwd, title, project_id),
+    )
+    sconn.commit()
+    sconn.close()
+
+    hist_path = target_codex / "thread_history_1.sqlite"
+    if hist_path.is_file():
+        hconn = sqlite3.connect(str(hist_path))
+        hconn.execute("INSERT INTO thread_history_projection_state VALUES (?, ?, ?)", (tid, size, 2))
+        hconn.execute("INSERT INTO thread_turns VALUES (?, 'srv-t0', 1, 'completed', ?, 1, ?)", (tid, spans[1][0], spans[1][1]))
+        hconn.commit()
+        hconn.close()
+
+    with (target_codex / "session_index.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": tid, "thread_name": title, "updated_at": "2026-12-10T12:00:01Z"}) + "\n")
+    with (target_codex / "history.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"session_id": tid, "ts": 1700009999, "text": title}) + "\n")
+    return rollout
+
+
+def test_apply_preserves_target_sessions_created_after_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repro 1: sessions created after preview OR mid-staging before apply lock must survive apply intact."""
+    from sai_cli.codex_migrate import importer as imp_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    srv = _seed_existing_target_server(target_home)
+    target_codex = srv["target_codex"]
+    project_root = target_home / "research" / "projects"
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # Preview runs first
+    prev = cm.import_codex(
+        bundle_path=bundle, apply=False, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert prev["ok"] is True
+
+    # Target user creates a brand-new session AFTER preview, BEFORE apply!
+    late_tid = _mk_uuid(601)
+    late_rollout = _add_live_server_thread(
+        target_home, target_codex, tid=late_tid, title="Created after preview", cwd=str(target_home)
+    )
+
+    # ALSO simulate a concurrent target session created AFTER apply began staging, right before lock acquisition!
+    mid_tid = _mk_uuid(609)
+    mid_rollout_holder: list[Path] = []
+    real_extract = imp_mod._extract_verified_bundle
+
+    def _extract_then_concurrent_write(b: Path, ed: Path):
+        m = real_extract(b, ed)
+        mid_rollout_holder.append(
+            _add_live_server_thread(
+                target_home, target_codex, tid=mid_tid, title="Created mid-apply before lock", cwd=str(target_home)
+            )
+        )
+        return m
+
+    monkeypatch.setattr(imp_mod, "_extract_verified_bundle", _extract_then_concurrent_write)
+
+    applied = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert applied["ok"] is True
+    assert applied["database_results"]["state"]["threads"]["target_total"] == 15  # 1 orig + 1 late + 1 mid + 12 imported
+
+    sconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        ids = {r[0] for r in sconn.execute("SELECT id FROM threads")}
+        assert {srv["server_tid"], late_tid, mid_tid, fx["t1_owner"]} <= ids
+    finally:
+        sconn.close()
+    assert late_rollout.is_file() and mid_rollout_holder[0].is_file()
+    sess_idx_text = (target_codex / "session_index.jsonl").read_text(encoding="utf-8")
+    hist_text = (target_codex / "history.jsonl").read_text(encoding="utf-8")
+    assert late_tid in sess_idx_text and mid_tid in sess_idx_text
+    assert late_tid in hist_text and mid_tid in hist_text
+
+    ver = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver["ok"] is True, ver["issues"]
+
+
+def test_rollback_preserves_post_migration_new_continued_and_renamed_work(tmp_path: Path) -> None:
+    """Repro 2: rollback must never destroy post-migration new chats, continuations, renames, or file edits."""
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    srv = _seed_existing_target_server(target_home)
+    target_codex = srv["target_codex"]
+    target_agents = target_home / ".agents" / "skills"
+    project_root = target_home / "research" / "projects"
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    applied = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert applied["ok"] is True
+
+    # Post-migration user work:
+    # (a) Brand-new chat inside migrated project POI_ISO
+    post_new_tid = _mk_uuid(602)
+    poi_ws = project_root / "POI_ISO"
+    post_new_rollout = _add_live_server_thread(
+        target_home, target_codex, tid=post_new_tid, title="Post-migration new chat",
+        cwd=str(poi_ws), project_id=fx["project_ids"]["POI_ISO"],
+    )
+
+    # (b) User continues migrated thread t1_owner (appends new turn to rollout + updates DB)
+    t1_seg2_dst = next((target_codex / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
+    extra_line = json.dumps({"timestamp": "2026-12-10T15:00:00Z", "ordinal": 8, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continued on server"}]}}) + "\n"
+    with t1_seg2_dst.open("ab") as fh:
+        fh.write(extra_line.encode("utf-8"))
+    sconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    sconn.execute("UPDATE threads SET updated_at = 9999 WHERE id = ?", (fx["t1_owner"],))
+    # (c) User renames migrated PEmeta thread
+    pemeta_tid = fx["proj_thread_ids"]["PEmeta"]
+    sconn.execute("UPDATE threads SET title = 'Renamed PEmeta by researcher' WHERE id = ?", (pemeta_tid,))
+    sconn.commit()
+    sconn.close()
+
+    # (d) User edits custom skill file & culturomics DATA-LOCATIONS.md
+    edited_skill = target_codex / "skills" / "custom-bio" / "SKILL.md"
+    edited_skill.write_text("# Custom Bio Skill (edited on server)\n", encoding="utf-8")
+    edited_dl = project_root / "培养组学" / "DATA-LOCATIONS.md"
+    edited_dl.write_text(edited_dl.read_text(encoding="utf-8") + "\nUser local note.\n", encoding="utf-8")
+
+    # Execute surgical drift-safe rollback
+    rb = cm.rollback_migration(Path(applied["backup_dir"]))
+    assert rb["ok"] is True
+    assert fx["t1_owner"] in rb["preserved_modified_threads"]
+    assert pemeta_tid in rb["preserved_modified_threads"]
+    assert post_new_tid in rb["preserved_post_migration_threads"]
+    assert str(edited_skill.resolve()) in rb["preserved_modified_files"]
+    assert str(edited_dl.resolve()) in rb["preserved_modified_files"]
+    assert fx["project_ids"]["POI_ISO"] in rb["preserved_projects"]
+    assert fx["project_ids"]["PEmeta"] in rb["preserved_projects"]
+    assert rb["rolled_back_threads"] == 10  # 12 migrated - 2 modified preserved
+
+    # Verify DB state: pre-existing + post-migration new + 2 modified migrated threads ALL survived!
+    sconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        assert sconn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert sconn.execute("PRAGMA foreign_key_check").fetchall() == []
+        remaining_ids = {r[0] for r in sconn.execute("SELECT id FROM threads")}
+        assert remaining_ids == {srv["server_tid"], post_new_tid, fx["t1_owner"], pemeta_tid}
+        renamed_title = sconn.execute("SELECT title FROM threads WHERE id = ?", (pemeta_tid,)).fetchone()[0]
+        assert renamed_title == "Renamed PEmeta by researcher"
+        remaining_pids = {r[0] for r in sconn.execute("SELECT id FROM projects")}
+        assert fx["project_ids"]["POI_ISO"] in remaining_pids
+        assert fx["project_ids"]["PEmeta"] in remaining_pids
+        assert fx["project_ids"]["SpatialRNA"] not in remaining_pids  # unused project cleanly removed!
+    finally:
+        sconn.close()
+
+    assert post_new_rollout.is_file()
+    assert "Continued on server" in t1_seg2_dst.read_text(encoding="utf-8")
+    assert "edited on server" in edited_skill.read_text(encoding="utf-8")
+    assert "User local note." in edited_dl.read_text(encoding="utf-8")
+    # Unmodified migrated thread rollout & agent skill cleanly removed
+    assert not (target_agents / "lab-pipeline" / "SKILL.md").exists()
+    assert post_new_tid in (target_codex / "session_index.jsonl").read_text(encoding="utf-8")
+    assert fx["proj_thread_ids"]["SpatialRNA"] not in (target_codex / "session_index.jsonl").read_text(encoding="utf-8")
+
+
+def test_mid_write_interruption_direct_rollback_and_retry_rollback_zero_orphans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repro 3: crash mid-index leaves atomic journal; direct rollback AND retry->rollback leave zero orphans."""
+    from sai_cli.codex_migrate import importer as imp_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    real_write_index = imp_mod._write_jsonl_index_file
+
+    def _boom_on_index(dst: Path, data: bytes) -> None:
+        raise OSError("simulated interruption while writing session_index.jsonl")
+
+    # 3A: Crash mid-index -> direct rollback leaves ZERO orphans
+    home_a = tmp_path / "srv_a"
+    srv_a = _seed_existing_target_server(home_a)
+    monkeypatch.setattr(imp_mod, "_write_jsonl_index_file", _boom_on_index)
+    with pytest.raises(cm.MigrationError) as exc_a:
+        cm.import_codex(
+            bundle_path=bundle, apply=True, target_codex_home=srv_a["target_codex"],
+            target_agents_skills_dir=home_a / ".agents" / "skills",
+            project_root=home_a / "research" / "projects", provider="sai",
+        )
+    assert exc_a.value.backup_dir is not None
+    assert (Path(exc_a.value.backup_dir) / "journal.json").is_file()
+    rb_a = cm.rollback_migration(Path(exc_a.value.backup_dir))
+    assert rb_a["ok"] is True
+    sconn = sqlite3.connect(str(srv_a["target_codex"] / "state_5.sqlite"))
+    try:
+        assert [r[0] for r in sconn.execute("SELECT id FROM threads")] == [srv_a["server_tid"]]
+        assert sconn.execute("SELECT count(*) FROM projects").fetchone()[0] == 0
+    finally:
+        sconn.close()
+    assert not (srv_a["target_codex"] / "goals_1.sqlite").exists()
+    assert not (home_a / "research" / "projects" / "catalog.json").exists()
+    assert not (home_a / ".agents" / "skills" / "lab-pipeline" / "SKILL.md").exists()
+
+    # 3B: Crash mid-index -> retry apply -> rollback retry -> ZERO orphans!
+    home_b = tmp_path / "srv_b"
+    srv_b = _seed_existing_target_server(home_b)
+    with pytest.raises(cm.MigrationError):
+        cm.import_codex(
+            bundle_path=bundle, apply=True, target_codex_home=srv_b["target_codex"],
+            target_agents_skills_dir=home_b / ".agents" / "skills",
+            project_root=home_b / "research" / "projects", provider="sai",
+        )
+
+    # Restore writer and retry without manually calling rollback first
+    monkeypatch.setattr(imp_mod, "_write_jsonl_index_file", real_write_index)
+    retried = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=srv_b["target_codex"],
+        target_agents_skills_dir=home_b / ".agents" / "skills",
+        project_root=home_b / "research" / "projects", provider="sai",
+    )
+    assert retried["ok"] is True
+    assert retried["recovered_incomplete_runs"] == 1
+    assert retried["database_results"]["state"]["threads"]["target_total"] == 13
+
+    # Rollback the retried run -> ZERO orphaned DB rows or files anywhere!
+    rb_b = cm.rollback_migration(Path(retried["backup_dir"]))
+    assert rb_b["ok"] is True
+    sconn = sqlite3.connect(str(srv_b["target_codex"] / "state_5.sqlite"))
+    try:
+        assert [r[0] for r in sconn.execute("SELECT id FROM threads")] == [srv_b["server_tid"]]
+        assert sconn.execute("SELECT count(*) FROM projects").fetchone()[0] == 0
+    finally:
+        sconn.close()
+    assert not (srv_b["target_codex"] / "goals_1.sqlite").exists()
+    assert not (srv_b["target_codex"] / "memories_1.sqlite").exists()
+    assert not (srv_b["target_codex"] / "thread_history_1.sqlite").exists()
+    assert not (home_b / "research" / "projects" / "catalog.json").exists()
+    assert len(list((srv_b["target_codex"] / "sessions").rglob("*.jsonl"))) == 1  # only original server thread!
+
+
+def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(tmp_path: Path) -> None:
+    """Repro 4: updated source thread must never be misclassified as identical; --update-existing safely fast-forwards."""
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    target_codex = target_home / ".codex"
+    project_root = target_home / "research" / "projects"
+
+    bundle_v1 = tmp_path / "v1.zip"
+    cm.export_codex(output_path=bundle_v1, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    cm.import_codex(
+        bundle_path=bundle_v1, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+
+    # Source adds a brand-new turn to t1_owner's active segment (t1_seg2)
+    src_seg2 = next((fx["codex_home"] / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
+    old_src_size = src_seg2.stat().st_size
+    new_rec = (
+        json.dumps(
+            {
+                "timestamp": "2026-12-01T09:00:00Z",
+                "ordinal": 8,
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "New turn on Windows PC"}]},
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    with src_seg2.open("ab") as fh:
+        fh.write(new_rec)
+    new_src_size = src_seg2.stat().st_size
+
+    sconn = sqlite3.connect(str(fx["codex_home"] / "state_5.sqlite"))
+    sconn.execute("UPDATE threads SET updated_at = 555, tokens_used = 420 WHERE id = ?", (fx["t1_owner"],))
+    sconn.commit()
+    sconn.close()
+    hconn = sqlite3.connect(str(fx["codex_home"] / "thread_history_1.sqlite"))
+    hconn.execute("INSERT INTO thread_turns VALUES (?, 'turn-3', 8, 'completed', ?, 8, ?)", (fx["t1_seg2"], old_src_size, new_src_size))
+    hconn.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset = ?, next_rollout_ordinal = 9 WHERE thread_id = ?", (new_src_size, fx["t1_seg2"]))
+    hconn.commit()
+    hconn.close()
+
+    bundle_v2 = tmp_path / "v2.zip"
+    cm.export_codex(output_path=bundle_v2, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # Default re-import MUST detect real divergence (not skip as identical) and keep target DB consistent
+    re_default = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert re_default["has_conflicts"] is True
+    assert len(re_default["thread_conflicts"]) == 1
+    conflict = re_default["thread_conflicts"][0]
+    assert conflict["thread_id"] == fx["t1_owner"]
+    assert "source_has_new_turns" in conflict["reasons"]
+    assert conflict["can_fast_forward"] is True
+    # Target DB remained consistent with v1 rollout (no orphan turn-3 inserted!)
+    ver_before_ff = cm.verify_codex(target_codex_home=target_codex, target_agents_skills_dir=target_home / ".agents" / "skills", project_root=project_root)
+    assert ver_before_ff["ok"] is True, ver_before_ff["issues"]
+
+    # Re-import WITH --update-existing safely fast-forwards the new turn & offsets!
+    re_ff = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert re_ff["thread_conflicts"] == []
+    assert re_ff["threads_updated"] == [fx["t1_owner"]]
+    dst_seg2 = next((target_codex / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
+    assert "New turn on Windows PC" in dst_seg2.read_text(encoding="utf-8")
+    ver_after_ff = cm.verify_codex(target_codex_home=target_codex, target_agents_skills_dir=target_home / ".agents" / "skills", project_root=project_root, bundle_path=bundle_v2)
+    assert ver_after_ff["ok"] is True, ver_after_ff["issues"]
+
+    # Rollback of the fast-forward update cleanly restores v1 state!
+    rb_ff = cm.rollback_migration(Path(re_ff["backup_dir"]))
+    assert rb_ff["ok"] is True
+    assert "New turn on Windows PC" not in dst_seg2.read_text(encoding="utf-8")
+
+    # Diverged edit on target must STILL be rejected as conflict even with --update-existing!
+    with dst_seg2.open("ab") as fh:
+        fh.write(b'{"timestamp":"2026-12-10T00:00:00Z","ordinal":8,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Diverged server edit"}]}}\n')
+    re_div = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert len(re_div["thread_conflicts"]) == 1
+    assert re_div["thread_conflicts"][0]["can_fast_forward"] is False
+    assert "Diverged server edit" in dst_seg2.read_text(encoding="utf-8")
+
+
+def test_archive_and_rollback_enforce_strict_path_and_symlink_boundaries(tmp_path: Path) -> None:
+    """Repro 2A: reject unlisted zip members, traversal, symlink members, and forged rollback journals."""
+    # 1. Unlisted extra member in ZIP
+    z_unlisted = tmp_path / "unlisted.zip"
+    with zipfile.ZipFile(z_unlisted, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"schema": cm.BUNDLE_SCHEMA, "files": [], "databases": {}}))
+        zf.writestr("codex/hidden.txt", "surprise")
+    with pytest.raises(cm.MigrationError, match="Unlisted archive member"):
+        cm.import_codex(bundle_path=z_unlisted, target_codex_home=tmp_path / "dst1")
+
+    # 2. Traversal member in ZIP
+    z_trav = tmp_path / "trav.zip"
+    with zipfile.ZipFile(z_trav, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"schema": cm.BUNDLE_SCHEMA, "files": [], "databases": {}}))
+        zf.writestr("../escape.txt", "escape")
+    with pytest.raises(cm.MigrationError, match="escapes staging root"):
+        cm.import_codex(bundle_path=z_trav, target_codex_home=tmp_path / "dst2")
+
+    # 3. Symlink member in ZIP
+    z_link = tmp_path / "link.zip"
+    with zipfile.ZipFile(z_link, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"schema": cm.BUNDLE_SCHEMA, "files": [], "databases": {}}))
+        info = zipfile.ZipInfo("codex/badlink")
+        info.external_attr = (0o120777) << 16
+        zf.writestr(info, "/etc/passwd")
+    with pytest.raises(cm.MigrationError, match="symbolic link"):
+        cm.import_codex(bundle_path=z_link, target_codex_home=tmp_path / "dst3")
+
+    # 4. Forged rollback journal targeting file outside authorized roots must be rejected
+    outside = tmp_path / "outside_precious.txt"
+    outside.write_text("precious\n", encoding="utf-8")
+    codex_home = tmp_path / "codex_target"
+    bdir = codex_home / "migration-backups" / "forged-1"
+    (bdir / "files").mkdir(parents=True)
+    forged_journal = {
+        "schema": cm.JOURNAL_SCHEMA,
+        "status": "completed",
+        "target_codex_home": str(codex_home),
+        "allowed_roots": [str(codex_home)],
+        "written_files": [{"path": str(outside), "sha256_after": cm.sha256_file(outside), "existed_before": False}],
+        "written_dirs": [],
+        "written_jsonl_appends": [],
+        "written_catalog": {},
+        "written_sqlite": {},
+    }
+    (bdir / "journal.json").write_text(json.dumps(forged_journal), encoding="utf-8")
+    with pytest.raises(cm.MigrationError, match="outside authorized"):
+        cm.rollback_migration(bdir)
+    assert outside.read_text(encoding="utf-8") == "precious\n"
+
+    # 5. Pre-existing symlink trap inside target codex_home rejected before apply writes
+    fx = build_synthetic_windows_codex(tmp_path / "src_sym")
+    bundle = tmp_path / "sym_bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    trap_codex = tmp_path / "trap_home" / ".codex"
+    trap_codex.mkdir(parents=True)
+    escape_dir = tmp_path / "escape_dir"
+    escape_dir.mkdir()
+    os.symlink(escape_dir, trap_codex / "skills")
+    with pytest.raises(cm.MigrationError, match="symlink/junction"):
+        cm.import_codex(
+            bundle_path=bundle, apply=True, target_codex_home=trap_codex,
+            target_agents_skills_dir=tmp_path / "trap_home" / ".agents" / "skills",
+            project_root=tmp_path / "trap_home" / "research" / "projects",
+        )
+    assert not list(escape_dir.iterdir())
+
+
+def test_multi_root_project_dirs_created_and_verify_catches_missing_items(tmp_path: Path) -> None:
+    """Repro 2C & 2D: all mapped roots of multi-root projects exist on disk, and verify catches missing dirs/files/rows."""
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    target_codex = target_home / ".codex"
+    target_agents = target_home / ".agents" / "skills"
+    project_root = target_home / "research" / "projects"
+    cryo_root_0 = target_home / "mapped_cryo_main"
+    cryo_root_1 = target_home / "mapped_cryo_raw"
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    applied = cm.import_codex(
+        bundle_path=bundle,
+        apply=True,
+        target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents,
+        project_root=project_root,
+        provider="sai",
+        map_specs=[
+            rf"E:\LabData\CryoEM_Map={cryo_root_0}",
+            rf"E:\LabArchive\CryoEM_Raw={cryo_root_1}",
+        ],
+    )
+    assert applied["ok"] is True
+    # BOTH mapped roots of multi-root project CryoEM_Map MUST exist as real directories!
+    assert cryo_root_0.is_dir() and cryo_root_1.is_dir()
+
+    ver_ok = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_agents,
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver_ok["ok"] is True, ver_ok["issues"]
+
+    # 1. Remove second root directory -> verify MUST fail and report missing project root + cwd dir!
+    cryo_root_1.rmdir()
+    ver_dir = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_agents,
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver_dir["ok"] is False
+    assert ver_dir["counts"]["missing_project_root_dirs"] >= 1
+    assert ver_dir["counts"]["missing_cwd_dirs"] >= 1
+    cryo_root_1.mkdir()
+
+    # 2. Remove earlier parent segment (seg0) of multi-segment history_base chain -> verify MUST fail!
+    seg0 = next((target_codex / "sessions").rglob(f"*{fx['t1_owner']}.jsonl"))
+    seg0_backup = seg0.read_bytes()
+    seg0.unlink()
+    ver_seg = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_agents,
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver_seg["ok"] is False
+    assert ver_seg["bundle_check"]["missing_segments"] >= 1
+    assert any("missing parent segment" in i for i in ver_seg["issues"])
+    seg0.write_bytes(seg0_backup)
+
+    # 3. Delete one turn row from thread_history_1.sqlite -> verify --bundle MUST fail!
+    hconn = sqlite3.connect(str(target_codex / "thread_history_1.sqlite"))
+    saved_turn = hconn.execute("SELECT * FROM thread_turns WHERE turn_id = 'turn-1'").fetchone()
+    hconn.execute("DELETE FROM thread_turns WHERE turn_id = 'turn-1'")
+    hconn.commit()
+    hconn.close()
+    ver_turn = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_agents,
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver_turn["ok"] is False
+    assert ver_turn["bundle_check"]["missing_turns"] == 1
+    hconn = sqlite3.connect(str(target_codex / "thread_history_1.sqlite"))
+    hconn.execute("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)", saved_turn)
+    hconn.commit()
+    hconn.close()
+
+    # 4. Delete DATA-LOCATIONS.md -> verify MUST report catalog failure!
+    dl = project_root / "POI_ISO" / "DATA-LOCATIONS.md"
+    dl_text = dl.read_text(encoding="utf-8")
+    dl.unlink()
+    ver_cat = cm.verify_codex(
+        target_codex_home=target_codex, target_agents_skills_dir=target_agents,
+        project_root=project_root, bundle_path=bundle,
+    )
+    assert ver_cat["ok"] is False and ver_cat["catalog"]["ok"] is False
+    dl.write_text(dl_text, encoding="utf-8")
+
+
+def test_powershell_entrypoint_ps51_and_windowsapps_stub_guards() -> None:
+    """Repro 2B: verify PS 5.1 strict-mode compatibility and WindowsApps stub filtering."""
+    ps1 = (Path(__file__).resolve().parents[1] / "scripts" / "Migrate-CodexToSai.ps1").read_text(encoding="utf-8")
+    assert "WindowsApps" in ps1
+    assert "-CommandType Application -All" in ps1
+    assert "$ErrorActionPreference = 'Continue'" in ps1
+    assert "@('migrate', 'codex') @runArgs" not in ps1
+    assert "[switch]$UpdateExisting" in ps1
+
+

@@ -8,8 +8,9 @@
     SSH chunks, restore the server-side Codex sidebar project tree and SQLite offsets, generate
     the distributed data catalog (`catalog.json` + `DATA-LOCATIONS.md`), and verify the result.
 
-    Runs in preview mode by default. Pass `-Apply` to execute with automatic pre-import backup
-    and one-command rollback support.
+    Compatible with both Windows PowerShell 5.1 and PowerShell 7+.
+    Runs in preview mode by default. Pass `-Apply` to execute with write-ahead backup and
+    drift-safe surgical rollback support.
 
 .EXAMPLE
     .\Migrate-CodexToSai.ps1 -Target sai
@@ -25,6 +26,8 @@ param(
     [string]$Target,
 
     [switch]$Apply,
+
+    [switch]$UpdateExisting,
 
     [string]$Provider = 'sai',
 
@@ -62,57 +65,127 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Test-IsWindowsAppsStub {
+    param([string]$CandidatePath)
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) {
+        return $false
+    }
+    return ($CandidatePath -like '*\Microsoft\WindowsApps\*')
+}
+
+function Test-PythonCandidate {
+    param(
+        [string]$Executable,
+        [string[]]$PrefixArgs
+    )
+
+    if (Test-IsWindowsAppsStub -CandidatePath $Executable) {
+        return $null
+    }
+
+    $probeCode = 'import sys; print("%d.%d|%s" % (sys.version_info[0], sys.version_info[1], sys.executable))'
+    $probeArgs = @()
+    if ($PrefixArgs -and $PrefixArgs.Count -gt 0) {
+        $probeArgs += $PrefixArgs
+    }
+    $probeArgs += @('-c', $probeCode)
+
+    $prevEap = $ErrorActionPreference
+    try {
+        # In Windows PowerShell 5.1, native stderr under EAP=Stop can throw even when redirected.
+        $ErrorActionPreference = 'Continue'
+        $rawLines = @(& $Executable @probeArgs 2>$null)
+        $code = $LASTEXITCODE
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    if ($code -ne 0 -or $rawLines.Count -lt 1) {
+        return $null
+    }
+    $firstLine = [string]$rawLines[0]
+    if ($firstLine -match '^(\d+)\.(\d+)\|(.+)$') {
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        $resolvedExe = [string]$Matches[3]
+        if (Test-IsWindowsAppsStub -CandidatePath $resolvedExe) {
+            return $null
+        }
+        if ($major -gt 3 -or ($major -eq 3 -and $minor -ge 9)) {
+            return @{ Exe = $Executable; Prefix = $PrefixArgs; Version = "$major.$minor" }
+        }
+    }
+    return $null
+}
+
 function Resolve-PythonCommand {
     param([string]$ExplicitPython)
 
     $candidates = @()
-    if ($ExplicitPython) {
-        $candidates += ,@($ExplicitPython)
-    } else {
-        $candidates += ,@('py', '-3')
-        $candidates += ,@('python')
-        $candidates += ,@('python3')
-        if ($env:LOCALAPPDATA) {
-            $localPythons = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python3*\python.exe') -ErrorAction SilentlyContinue |
-                Sort-Object FullName -Descending
-            foreach ($item in $localPythons) {
-                $candidates += ,@($item.FullName)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPython)) {
+        if (-not (Test-Path -LiteralPath $ExplicitPython)) {
+            $cmdMatch = @(Get-Command -Name $ExplicitPython -CommandType Application -All -ErrorAction SilentlyContinue)
+            if ($cmdMatch.Count -eq 0) {
+                throw "Specified Python executable was not found: $ExplicitPython"
             }
+            foreach ($m in $cmdMatch) {
+                $candidates += @{ Exe = $m.Source; Prefix = @() }
+            }
+        } else {
+            $candidates += @{ Exe = (Resolve-Path -LiteralPath $ExplicitPython).Path; Prefix = @() }
         }
-    }
-
-    foreach ($cand in $candidates) {
-        $exe = $cand[0]
-        $prefix = @()
-        if ($cand.Count -gt 1) {
-            $prefix = $cand[1..($cand.Count - 1)]
+    } else {
+        # 1. Windows Python Launcher (`py -3`) avoids Microsoft Store WindowsApps aliases
+        foreach ($cmd in @(Get-Command -Name 'py' -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            $candidates += @{ Exe = $cmd.Source; Prefix = @('-3') }
         }
-        $cmdInfo = Get-Command -Name $exe -ErrorAction SilentlyContinue
-        if (-not $cmdInfo -and -not (Test-Path -LiteralPath $exe)) {
-            continue
-        }
-        try {
-            $verArgs = @($prefix + @('-c', 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")'))
-            $verText = (& $exe @verArgs 2>$null | Select-Object -First 1)
-            if ($LASTEXITCODE -eq 0 -and $verText -match '^(\d+)\.(\d+)$') {
-                $major = [int]$Matches[1]
-                $minor = [int]$Matches[2]
-                if ($major -gt 3 -or ($major -eq 3 -and $minor -ge 9)) {
-                    return @{ Exe = $exe; Prefix = $prefix; Version = "$major.$minor" }
+        # 2. All `python` and `python3` entries on PATH, skipping WindowsApps stubs
+        foreach ($name in @('python', 'python3')) {
+            foreach ($cmd in @(Get-Command -Name $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+                if (-not (Test-IsWindowsAppsStub -CandidatePath $cmd.Source)) {
+                    $candidates += @{ Exe = $cmd.Source; Prefix = @() }
                 }
             }
-        } catch {
-            continue
+        }
+        # 3. Standard per-user and system Python / Conda installation paths on Windows
+        $globPaths = @()
+        if ($env:LOCALAPPDATA) {
+            $globPaths += (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python3*\python.exe')
+        }
+        if ($env:CONDA_PREFIX) {
+            $globPaths += (Join-Path $env:CONDA_PREFIX 'python.exe')
+        }
+        $globPaths += 'C:\Python3*\python.exe'
+        foreach ($pattern in $globPaths) {
+            $found = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
+            foreach ($item in $found) {
+                $candidates += @{ Exe = $item.FullName; Prefix = @() }
+            }
         }
     }
 
-    throw 'Python 3.9+ was not found. Install Python 3.9+ or pass -Python <path-to-python.exe>.'
+    $seen = @{}
+    foreach ($cand in $candidates) {
+        $key = ($cand.Exe.ToLowerInvariant() + '|' + ($cand.Prefix -join ' '))
+        if ($seen.ContainsKey($key)) {
+            continue
+        }
+        $seen[$key] = $true
+        $ok = Test-PythonCandidate -Executable $cand.Exe -PrefixArgs $cand.Prefix
+        if ($null -ne $ok) {
+            return $ok
+        }
+    }
+
+    throw 'Python 3.9+ was not found (Microsoft Store WindowsApps stubs are skipped). Install Python 3.9+ or pass -Python <path-to-python.exe>.'
 }
 
 function Resolve-CoreLauncher {
     param([string]$ExplicitScriptPath)
 
-    if ($ExplicitScriptPath) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitScriptPath)) {
         if (-not (Test-Path -LiteralPath $ExplicitScriptPath)) {
             throw "Core migration script not found at: $ExplicitScriptPath"
         }
@@ -133,14 +206,15 @@ function Resolve-CoreLauncher {
     return $null
 }
 
-if (-not (Get-Command -Name 'ssh' -ErrorAction SilentlyContinue)) {
+$sshCmd = @(Get-Command -Name 'ssh' -CommandType Application -All -ErrorAction SilentlyContinue)
+if ($sshCmd.Count -eq 0) {
     throw 'OpenSSH client (`ssh`) was not found on PATH. Enable Windows OpenSSH Client first.'
 }
 
 $launcher = Resolve-CoreLauncher -ExplicitScriptPath $ScriptPath
-$saiCli = Get-Command -Name 'sai' -ErrorAction SilentlyContinue
+$saiCliCmd = @(Get-Command -Name 'sai' -CommandType Application -All -ErrorAction SilentlyContinue)
 
-$runArgs = @(
+[string[]]$runArgs = @(
     'run',
     '--target', $Target,
     '--remote-dir', $RemoteDir,
@@ -153,45 +227,60 @@ if ($Apply) {
 } else {
     $runArgs += '--preview'
 }
-if ($Provider) {
+if ($UpdateExisting) {
+    $runArgs += '--update-existing'
+}
+if (-not [string]::IsNullOrWhiteSpace($Provider)) {
     $runArgs += @('--provider', $Provider)
 }
-if ($ProjectRoot) {
+if (-not [string]::IsNullOrWhiteSpace($ProjectRoot)) {
     $runArgs += @('--project-root', $ProjectRoot)
 }
-if ($CloudDrive) {
+if (-not [string]::IsNullOrWhiteSpace($CloudDrive)) {
     $runArgs += @('--cloud-drive', $CloudDrive)
 }
-if ($Output) {
+if (-not [string]::IsNullOrWhiteSpace($Output)) {
     $runArgs += @('--output', $Output)
 }
-if ($CodexHome) {
+if (-not [string]::IsNullOrWhiteSpace($CodexHome)) {
     $runArgs += @('--codex-home', $CodexHome)
 }
-foreach ($m in $Map) {
-    $runArgs += @('--map', $m)
+foreach ($m in @($Map)) {
+    if (-not [string]::IsNullOrWhiteSpace($m)) {
+        $runArgs += @('--map', $m)
+    }
 }
-foreach ($d in $Dataset) {
-    $runArgs += @('--dataset', $d)
+foreach ($d in @($Dataset)) {
+    if (-not [string]::IsNullOrWhiteSpace($d)) {
+        $runArgs += @('--dataset', $d)
+    }
 }
-foreach ($opt in $SshOpt) {
-    $runArgs += @('--ssh-opt', $opt)
+foreach ($opt in @($SshOpt)) {
+    if (-not [string]::IsNullOrWhiteSpace($opt)) {
+        $runArgs += @('--ssh-opt', $opt)
+    }
 }
 
-if ($launcher) {
+if ($null -ne $launcher) {
     $py = Resolve-PythonCommand -ExplicitPython $Python
     if ($Json) {
         $runArgs += '--json'
     }
     if ($launcher.Kind -eq 'script') {
-        $invokeArgs = @($py.Prefix + @($launcher.Path) + $runArgs)
+        [string[]]$invokeArgs = @()
+        if ($py.Prefix -and $py.Prefix.Count -gt 0) { $invokeArgs += $py.Prefix }
+        $invokeArgs += $launcher.Path
+        $invokeArgs += $runArgs
         & $py.Exe @invokeArgs
         exit $LASTEXITCODE
     }
     $prevPythonPath = $env:PYTHONPATH
     try {
         $env:PYTHONPATH = if ($prevPythonPath) { "$($launcher.SrcRoot);$prevPythonPath" } else { $launcher.SrcRoot }
-        $invokeArgs = @($py.Prefix + @('-m', 'sai_cli.codex_migrate') + $runArgs)
+        [string[]]$invokeArgs = @()
+        if ($py.Prefix -and $py.Prefix.Count -gt 0) { $invokeArgs += $py.Prefix }
+        $invokeArgs += @('-m', 'sai_cli.codex_migrate')
+        $invokeArgs += $runArgs
         & $py.Exe @invokeArgs
         exit $LASTEXITCODE
     } finally {
@@ -199,9 +288,10 @@ if ($launcher) {
     }
 }
 
-if ($saiCli) {
+if ($saiCliCmd.Count -gt 0) {
     $fmt = if ($Json) { 'json' } else { 'table' }
-    & $saiCli.Source @('migrate', 'codex') @runArgs @('--format', $fmt)
+    [string[]]$cliArgs = @('migrate', 'codex') + $runArgs + @('--format', $fmt)
+    & $saiCliCmd[0].Source @cliArgs
     exit $LASTEXITCODE
 }
 
