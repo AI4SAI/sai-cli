@@ -94,6 +94,7 @@ add `--apply` to accept. This v2 workflow requires the paired Portal update.
 ## Learn more
 
 - [First-use guide for this source version](docs/getting-started.md)
+- [Codex one-click migration and distributed research catalog](docs/codex-migration.md)
 - [Human and Agent scope](docs/terminal-scope.md)
 - [Supported management and receipts](docs/portal-management.md)
 - [Architecture and ownership](docs/architecture.md)
