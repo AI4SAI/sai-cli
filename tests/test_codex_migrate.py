@@ -2197,12 +2197,16 @@ def test_rollback_with_surviving_open_index_writer_preserves_inode_and_visibilit
         rb1 = cm.rollback_migration(Path(applied["backup_dir"]))
         assert rb1["ok"] is False
         assert rb1["complete"] is False
-        assert rb1["status"] == "partially_rolled_back"
+        assert rb1["status"] == "deferred_target_active"
+        assert rb1["deferred_reason"] == "active_writer_open"
+        assert rb1["rolled_back_threads"] == 0
+        assert rb1["removed_files"] == 0
         assert len(rb1["deferred_jsonl_rollbacks"]) == 1
         defer = rb1["deferred_jsonl_rollbacks"][0]
         assert Path(defer["path"]).resolve() == sess_idx.resolve()
         assert defer["reason"] == "active_writer_open"
         assert proc.pid in defer["writer_pids"]
+        assert any(Path(w["path"]).resolve() == sess_idx.resolve() and w["pid"] == proc.pid for w in rb1["active_writers"])
         assert sess_idx.stat().st_ino == orig_inode  # inode NEVER replaced!
 
         # Tell surviving writer to append AFTER rollback returned and then exit!
@@ -2225,11 +2229,157 @@ def test_rollback_with_surviving_open_index_writer_preserves_inode_and_visibilit
     assert rb2["ok"] is True
     assert rb2["complete"] is True
     assert rb2["status"] == "rolled_back"
+    assert rb2["active_writers"] == []
     assert rb2["deferred_jsonl_rollbacks"] == []
+    assert rb2["rolled_back_threads"] == 12
     assert sess_idx.stat().st_ino == orig_inode
 
     final_lines = [json.loads(ln) for ln in sess_idx.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert {o["id"] for o in final_lines} == {srv["server_tid"], surviving_tid_after_rb}
+
+
+def test_rollback_defers_when_rollout_writer_active_then_preserves_continued_session_once_quiescent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unified quiescence boundary: active rollout writer defers whole rollback without splitting session; retry preserves continued chat."""
+    from sai_cli.codex_migrate import journal as jrnl_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    srv = _seed_existing_target_server(target_home)
+    target_codex = srv["target_codex"]
+    project_root = target_home / "research" / "projects"
+
+    sess_idx = target_codex / "session_index.jsonl"
+    sess_idx.write_text(
+        json.dumps({"id": srv["server_tid"], "thread_name": "Initial server chat", "updated_at": "2026-12-01T00:00:01Z"}) + "\n",
+        encoding="utf-8",
+    )
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    applied = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert applied["ok"] is True
+
+    spatial_tid = fx["proj_thread_ids"]["SpatialRNA"]
+    spatial_rollout = next((target_codex / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+    sess_ino_orig = sess_idx.stat().st_ino
+
+    # 1. Separate writer process holds an open writable handle on SpatialRNA's rollout file across rollback!
+    writer_script = (
+        "import json, sys\n"
+        "p = sys.argv[1]\n"
+        "fh = open(p, 'ab')\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "rec = {'timestamp': '2026-12-11T03:00:00Z', 'ordinal': 2, 'type': 'response_item', "
+        "'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Continued live while rollback deferred'}]}}\n"
+        "fh.write((json.dumps(rec, separators=(',', ':')) + '\\n').encode('utf-8'))\n"
+        "fh.flush()\n"
+        "fh.close()\n"
+        "sys.stdout.write('DONE\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", writer_script, str(spatial_rollout)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "READY"
+
+        # Rollback MUST defer cleanly without deleting rollout, touching index, or deleting DB rows!
+        rb1 = cm.rollback_migration(Path(applied["backup_dir"]))
+        assert rb1["ok"] is False
+        assert rb1["complete"] is False
+        assert rb1["status"] == "deferred_target_active"
+        assert rb1["deferred_reason"] == "active_writer_open"
+        assert rb1["rolled_back_threads"] == 0
+        assert rb1["removed_files"] == 0
+        assert rb1["restored_files"] == 0
+        assert any(
+            Path(w["path"]).resolve() == spatial_rollout.resolve() and w["pid"] == proc.pid
+            for w in rb1["active_writers"]
+        )
+
+        # Verify ZERO partial mutations (entire session rollout + DB + turns + index intact!)
+        assert spatial_rollout.is_file()
+        sconn_mid = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+        try:
+            assert sconn_mid.execute("SELECT count(*) FROM threads").fetchone()[0] == 13
+            assert sconn_mid.execute("SELECT count(*) FROM projects").fetchone()[0] == 10
+        finally:
+            sconn_mid.close()
+        hconn_mid = sqlite3.connect(str(target_codex / "thread_history_1.sqlite"))
+        try:
+            assert hconn_mid.execute("SELECT count(*) FROM thread_turns").fetchone()[0] == 14
+        finally:
+            hconn_mid.close()
+        assert spatial_tid in sess_idx.read_text(encoding="utf-8")
+        assert json.loads((Path(applied["backup_dir"]) / "journal.json").read_text(encoding="utf-8"))["status"] == "deferred_target_active"
+
+        # Active writer appends new message to its open rollout FD and closes (target becomes quiescent)
+        proc.stdin.write("WRITE\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "DONE"
+        proc.wait(timeout=10)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # 2. If quiescence cannot be verified, rollback MUST ALSO defer with zero mutations!
+    real_quiescence = jrnl_mod._check_target_quiescence
+    monkeypatch.setattr(jrnl_mod, "_check_target_quiescence", lambda *a, **kw: ([], False))
+    rb_unver = cm.rollback_migration(Path(applied["backup_dir"]))
+    assert rb_unver["ok"] is False
+    assert rb_unver["status"] == "deferred_target_active"
+    assert rb_unver["deferred_reason"] == "quiescence_unverifiable"
+    assert rb_unver["rolled_back_threads"] == 0
+    monkeypatch.setattr(jrnl_mod, "_check_target_quiescence", real_quiescence)
+
+    # 3. Target is now quiescent: retry rollback on the SAME journal!
+    # Continued SpatialRNA session MUST stay 100% preserved & readable; all 11 untouched migrated sessions roll back!
+    rb2 = cm.rollback_migration(Path(applied["backup_dir"]))
+    assert rb2["ok"] is True
+    assert rb2["complete"] is True
+    assert rb2["status"] == "rolled_back"
+    assert rb2["active_writers"] == []
+    assert rb2["rolled_back_threads"] == 11
+    assert rb2["preserved_modified_threads"] == [spatial_tid]
+    assert fx["project_ids"]["SpatialRNA"] in rb2["preserved_projects"]
+    assert sess_idx.stat().st_ino == sess_ino_orig
+
+    assert spatial_rollout.is_file()
+    assert "Continued live while rollback deferred" in spatial_rollout.read_text(encoding="utf-8")
+
+    sconn_end = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        assert sconn_end.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert sconn_end.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert {r[0] for r in sconn_end.execute("SELECT id FROM threads")} == {srv["server_tid"], spatial_tid}
+        assert {r[0] for r in sconn_end.execute("SELECT id FROM projects")} == {fx["project_ids"]["SpatialRNA"]}
+    finally:
+        sconn_end.close()
+
+    hconn_end = sqlite3.connect(str(target_codex / "thread_history_1.sqlite"))
+    try:
+        assert {r[0] for r in hconn_end.execute("SELECT thread_id FROM thread_turns")} == {spatial_tid}
+    finally:
+        hconn_end.close()
+
+    idx_ids = {json.loads(ln)["id"] for ln in sess_idx.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert idx_ids == {srv["server_tid"], spatial_tid}
+
 
 
 

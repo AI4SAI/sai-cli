@@ -559,21 +559,20 @@ def format_human_summary(result: dict[str, Any]) -> str:
             *(f"  ISSUE:     {issue}" for issue in result.get("issues", [])),
         ])
     elif action == "rollback":
-        header = (
-            f"Rollback PARTIALLY completed (deferred JSONL cleanup while active writer open) from {result['backup_dir']}"
-            if result.get("deferred_jsonl_rollbacks")
-            else f"Rollback completed from {result['backup_dir']}"
-        )
-        lines.extend([
-            header,
-            f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
-            f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
-            f"  Dirs:      {result['removed_dirs']} empty directories removed",
-        ])
-        for item in result.get("deferred_jsonl_rollbacks", []):
+        if result.get("status") == "deferred_target_active" or result.get("active_writers"):
             lines.append(
-                f"  Deferred:  {item['path']} ({item.get('reason', 'active_writer_open')}; re-run rollback after writer closes)"
+                f"Rollback DEFERRED ({result.get('deferred_reason') or 'active_writer_open'}): target CODEX_HOME is active; no changes were made ({result['backup_dir']})"
             )
+            for item in result.get("active_writers", []):
+                lines.append(f"  Active:    {item['path']} (pid={item.get('pid')})")
+            lines.append("  Next step: close active Codex writers so target is quiescent, then re-run rollback on the same backup directory.")
+        else:
+            lines.extend([
+                f"Rollback completed from {result['backup_dir']}",
+                f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
+                f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
+                f"  Dirs:      {result['removed_dirs']} empty directories removed",
+            ])
     elif action == "run":
         for key in ("export", "upload", "import", "verify"):
             if result.get(key):
