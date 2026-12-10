@@ -120,19 +120,52 @@ messages = {}
 local org = new_job({
     work_dir = "/org/org-example/share/run",
     account = nil,
+    default_account = "org-example",
     tres_per_node = "gres/gpu:4",
 })
 assert(slurm_job_submit(org, {}, 1000) == slurm.SUCCESS)
 assert(org.account == "org-example")
+assert(#messages == 1 and messages[1] == "计费账户：org-example（按目录选择）")
+
+messages = {}
+local explicit_same = new_job({
+    work_dir = "/org/org-example/proj-research/run",
+    account = "proj-research",
+    tres_per_node = "gres/gpu:4",
+})
+assert(slurm_job_submit(explicit_same, {}, 1000) == slurm.SUCCESS)
+assert(explicit_same.account == "proj-research")
+assert(#messages == 1 and messages[1] == "计费账户：proj-research（显式指定）")
+
+messages = {}
+local explicit_unrecognized = new_job({
+    work_dir = "/scratch/unrecognized/run",
+    account = "org-example",
+    tres_per_node = "gres/gpu:4",
+})
+assert(slurm_job_submit(explicit_unrecognized, {}, 1000) == slurm.SUCCESS)
+assert(explicit_unrecognized.account == "org-example")
+assert(#messages == 1 and messages[1] == "计费账户：org-example（显式指定，目录无法确定账户）")
 
 messages = {}
 local home = new_job({
     work_dir = "/home/alice/projects/run", -- public-scan: allow-test-vector
     account = nil,
+    default_account = "private-alice",
     tres_per_node = "gres/gpu:4",
 })
 assert(slurm_job_submit(home, {}, 1000) == slurm.SUCCESS)
 assert(home.account == "private-alice")
+assert(#messages == 1 and messages[1] == "计费账户：private-alice（按目录选择）")
+
+messages = {}
+local rejected_gpu = new_job({
+    work_dir = "/org/org-example/proj-research/run",
+    account = nil,
+    tres_per_node = "gres/gpu:3",
+})
+assert(slurm_job_submit(rejected_gpu, {}, 1000) == slurm.ESLURM_INVALID_GRES)
+assert(not message_contains("计费账户："))
 
 messages = {}
 local alias = new_job({
