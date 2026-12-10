@@ -258,6 +258,7 @@ def _analyze_live_target(
 
     identical_tids: set[str] = set()
     fast_forward_tids: set[str] = set()
+    ff_expected: dict[str, dict[str, Any]] = {}
     conflicted_tids: set[str] = set()
     conflicted_sids: set[str] = set()
     thread_conflicts: list[dict[str, Any]] = []
@@ -274,6 +275,7 @@ def _analyze_live_target(
         reasons: list[str] = []
         src_total_bytes = dst_total_bytes = 0
         src_turn_count = dst_turn_count = 0
+        seg_snapshots: dict[str, dict[str, Any]] = {}
 
         for conv in owner_segs:
             sid = conv.info.segment_id
@@ -284,12 +286,18 @@ def _analyze_live_target(
             dst_turn_count += len(dst_turns.get(sid, set()))
 
             if not dst_p.is_file():
+                seg_snapshots[str(dst_p)] = {"existed": False, "size": 0, "sha256": None}
                 all_identical = False
                 reasons.append("new_continuation_segment")
                 continue
 
             dst_bytes = dst_p.read_bytes()
             dst_total_bytes += len(dst_bytes)
+            seg_snapshots[str(dst_p)] = {
+                "existed": True,
+                "size": len(dst_bytes),
+                "sha256": hashlib.sha256(dst_bytes).hexdigest(),
+            }
             if src_bytes == dst_bytes:
                 continue
 
@@ -384,6 +392,14 @@ def _analyze_live_target(
             identical_tids.add(tid)
         elif update_existing and can_ff:
             fast_forward_tids.add(tid)
+            ff_expected[tid] = {
+                "state_fingerprint": thread_fingerprint(lrow),
+                "turns_by_seg": {
+                    c.info.segment_id: set(dst_turns.get(c.info.segment_id, set()))
+                    for c in owner_segs
+                },
+                "rollouts": seg_snapshots,
+            }
         else:
             conflicted_tids.add(tid)
             conflicted_sids.update(c.info.segment_id for c in owner_segs)
@@ -418,6 +434,7 @@ def _analyze_live_target(
         "live_threads": live_threads,
         "identical_tids": identical_tids,
         "fast_forward_tids": fast_forward_tids,
+        "ff_expected": ff_expected,
         "conflicted_tids": conflicted_tids,
         "conflicted_sids": conflicted_sids,
         "thread_conflicts": thread_conflicts,
@@ -427,6 +444,132 @@ def _analyze_live_target(
 # ---------------------------------------------------------------------------
 # Live transactional SQLite merge helpers (never clobber concurrent writes!)
 # ---------------------------------------------------------------------------
+
+
+def _read_all_fd(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        buf = os.read(fd, 1024 * 1024)
+        if not buf:
+            break
+        chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if not n:
+            raise OSError("Short write on rollout file descriptor")
+        written += n
+
+
+def _undo_ff_rollout_writes(applied: Sequence[tuple[Path, int | None, bytes]]) -> None:
+    o_bin = getattr(os, "O_BINARY", 0)
+    for dst_p, orig_size, delta in reversed(applied):
+        if orig_size is None:
+            dst_p.unlink(missing_ok=True)
+            continue
+        if not dst_p.is_file() or not delta:
+            continue
+        fd = os.open(str(dst_p), os.O_RDWR | o_bin)
+        try:
+            cur = _read_all_fd(fd)
+            if len(cur) >= orig_size + len(delta) and cur.endswith(delta):
+                os.ftruncate(fd, len(cur) - len(delta))
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+
+def _apply_fast_forward_rollouts_checked(
+    items: Sequence[dict[str, Any]],
+    expected_rollouts: dict[str, dict[str, Any]],
+) -> tuple[bool, list[str], list[tuple[Path, int | None, bytes]]]:
+    """Re-verify every target rollout at write point and append only the verified fast-forward delta."""
+    # Pre-flight: verify EVERY known segment of this thread still matches pre-analysis snapshot
+    for raw_path, exp in expected_rollouts.items():
+        dst_p = Path(raw_path)
+        if exp["existed"]:
+            if not dst_p.is_file():
+                return False, ["concurrent_target_rollout_changed"], []
+            cur_bytes = dst_p.read_bytes()
+            if len(cur_bytes) != exp["size"] or hashlib.sha256(cur_bytes).hexdigest() != exp["sha256"]:
+                return False, ["concurrent_target_rollout_changed"], []
+        elif dst_p.exists():
+            return False, ["concurrent_target_rollout_changed"], []
+
+    o_bin = getattr(os, "O_BINARY", 0)
+    applied: list[tuple[Path, int | None, bytes]] = []
+    for item in items:
+        dst_p: Path = item["dst"]
+        src_bytes = item["src"].read_bytes()
+        exp = expected_rollouts.get(
+            str(dst_p),
+            {"existed": bool(item.get("existed_before", True)), "size": 0, "sha256": None},
+        )
+        if exp["existed"]:
+            orig_size = int(exp["size"])
+            if len(src_bytes) < orig_size or hashlib.sha256(src_bytes[:orig_size]).hexdigest() != exp["sha256"]:
+                _undo_ff_rollout_writes(applied)
+                return False, ["concurrent_target_rollout_changed"], []
+            delta = src_bytes[orig_size:]
+            if not delta:
+                continue
+            try:
+                fd = os.open(str(dst_p), os.O_RDWR | os.O_APPEND | o_bin)
+            except OSError:
+                _undo_ff_rollout_writes(applied)
+                return False, ["concurrent_target_rollout_changed"], []
+            try:
+                cur_bytes = _read_all_fd(fd)
+                if len(cur_bytes) != orig_size or hashlib.sha256(cur_bytes).hexdigest() != exp["sha256"]:
+                    _undo_ff_rollout_writes(applied)
+                    return False, ["concurrent_target_rollout_changed"], []
+                _write_all_fd(fd, delta)
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                post_size = os.fstat(fd).st_size
+                if post_size != orig_size + len(delta):
+                    # A concurrent O_APPEND writer raced right before our write: strip only our trailing delta.
+                    full_after = _read_all_fd(fd)
+                    if full_after.endswith(delta):
+                        os.ftruncate(fd, len(full_after) - len(delta))
+                        try:
+                            os.fsync(fd)
+                        except OSError:
+                            pass
+                    _undo_ff_rollout_writes(applied)
+                    return False, ["concurrent_target_rollout_changed"], []
+            finally:
+                os.close(fd)
+            applied.append((dst_p, orig_size, delta))
+        else:
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(str(dst_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_bin, 0o600)
+            except FileExistsError:
+                _undo_ff_rollout_writes(applied)
+                return False, ["concurrent_target_rollout_changed"], []
+            try:
+                _write_all_fd(fd, src_bytes)
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            applied.append((dst_p, None, src_bytes))
+
+    return True, [], applied
 
 
 def _live_merge_state_db(
@@ -443,6 +586,12 @@ def _live_merge_state_db(
     conflicted_tids: set[str],
     updated_rollouts_by_tid: dict[str, list[dict[str, Any]]],
     backup_rel_path: str | None,
+    target_hist_db: Path | None = None,
+    ff_expected: dict[str, dict[str, Any]] | None = None,
+    planned_ff_by_tid: dict[str, list[dict[str, Any]]] | None = None,
+    ff_file_records_by_tid: dict[str, list[dict[str, Any]]] | None = None,
+    cancelled_ff_out: dict[str, list[str]] | None = None,
+    written_ff_records_out: list[dict[str, Any]] | None = None,
     pre_commit_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Incrementally merge into LIVE target state DB inside BEGIN IMMEDIATE."""
@@ -471,6 +620,9 @@ def _live_merge_state_db(
         "inserted_spawn_edges": [],
         "inserted_misc_rows": {},
     }
+
+    ff_undo_log: list[tuple[Path, int | None, bytes]] = []
+    effective_conflicted = set(conflicted_tids)
 
     try:
         dconn.execute("PRAGMA foreign_keys = OFF")
@@ -551,6 +703,55 @@ def _live_merge_state_db(
                 if tid in live_rows:
                     if tid in fast_forward_tids:
                         before_row = live_rows[tid]
+                        exp = (ff_expected or {}).get(tid)
+                        cancel_reasons: list[str] = []
+                        if exp is not None:
+                            live_fp = thread_fingerprint(before_row)
+                            exp_fp = exp["state_fingerprint"]
+                            if live_fp != exp_fp:
+                                cancel_reasons.append("concurrent_target_metadata_changed")
+                                for field in (
+                                    "title",
+                                    "name",
+                                    "archived",
+                                    "archived_at",
+                                    "cwd",
+                                    "project_id",
+                                    "model_provider",
+                                    "updated_at",
+                                    "tokens_used",
+                                    "rollout_path",
+                                ):
+                                    if live_fp.get(field) != exp_fp.get(field):
+                                        cancel_reasons.append(f"target_{field}_modified")
+                            if not cancel_reasons and target_hist_db and target_hist_db.is_file():
+                                live_turns = _read_turns_by_seg(target_hist_db)
+                                for sid, exp_turns in exp["turns_by_seg"].items():
+                                    if live_turns.get(sid, set()) != exp_turns:
+                                        cancel_reasons.append("concurrent_target_turns_added")
+                                        break
+                        if cancel_reasons:
+                            effective_conflicted.add(tid)
+                            if cancelled_ff_out is not None:
+                                cancelled_ff_out[tid] = sorted(set(cancel_reasons))
+                            sk += 1
+                            continue
+
+                        ff_items = (planned_ff_by_tid or {}).get(tid, [])
+                        exp_rollouts = exp["rollouts"] if exp is not None else {}
+                        ff_ok, rollout_reasons, tid_undo = _apply_fast_forward_rollouts_checked(
+                            ff_items, exp_rollouts
+                        )
+                        if not ff_ok:
+                            effective_conflicted.add(tid)
+                            if cancelled_ff_out is not None:
+                                cancelled_ff_out[tid] = sorted(set(rollout_reasons))
+                            sk += 1
+                            continue
+                        ff_undo_log.extend(tid_undo)
+                        if written_ff_records_out is not None:
+                            written_ff_records_out.extend((ff_file_records_by_tid or {}).get(tid, []))
+
                         upd_cols = [c for c in ("rollout_path", "updated_at", "tokens_used", "title", "name", "archived", "archived_at", "cwd", "project_id", "model_provider") if c in dst_cols_set and c in rec]
                         assigns = ", ".join(f'"{c}" = ?' for c in upd_cols)
                         dconn.execute(f"UPDATE threads SET {assigns} WHERE id = ?", [rec[c] for c in upd_cols] + [before_row["id"]])
@@ -567,7 +768,7 @@ def _live_merge_state_db(
                         sk += 1
                     continue
 
-                if tid in conflicted_tids:
+                if tid in effective_conflicted:
                     sk += 1
                     continue
 
@@ -597,7 +798,7 @@ def _live_merge_state_db(
             ins = sk = 0
             for r in sconn.execute("SELECT parent_thread_id, child_thread_id, status FROM thread_spawn_edges"):
                 p_tid, c_tid = r["parent_thread_id"], r["child_thread_id"]
-                if p_tid.lower() in conflicted_tids or c_tid.lower() in conflicted_tids:
+                if p_tid.lower() in effective_conflicted or c_tid.lower() in effective_conflicted:
                     sk += 1
                     continue
                 cur = dconn.execute("INSERT OR IGNORE INTO thread_spawn_edges (parent_thread_id, child_thread_id, status) VALUES (?, ?, ?)", (p_tid, c_tid, r["status"]))
@@ -623,7 +824,7 @@ def _live_merge_state_db(
             for row in sconn.execute(f'SELECT {col_sql} FROM "{tbl}"'):
                 rec = dict(row)
                 owner = str(rec.get("thread_id") or rec.get("session_id") or "").lower()
-                if owner and owner in conflicted_tids:
+                if owner and owner in effective_conflicted:
                     sk += 1
                     continue
                 if tbl == "thread_attachments" and isinstance(rec.get("payload"), str) and "attachments" in rec["payload"]:
@@ -663,6 +864,7 @@ def _live_merge_state_db(
             dconn.rollback()
         except sqlite3.Error:
             pass
+        _undo_ff_rollout_writes(ff_undo_log)
         raise
     finally:
         dconn.close()
@@ -994,8 +1196,15 @@ def _plan_non_db_writes(
             elif tid in ff_tids:
                 planned_ff.append({
                     "src": conv.converted_path, "dst": dst_p,
-                    "owner_thread_id": tid, "segment_id": sid, "sha256_after": src_sha,
+                    "owner_thread_id": tid, "segment_id": sid,
+                    "existed_before": True, "sha256_after": src_sha,
                 })
+        elif tid in ff_tids:
+            planned_ff.append({
+                "src": conv.converted_path, "dst": dst_p,
+                "owner_thread_id": tid, "segment_id": sid,
+                "existed_before": False, "sha256_after": sha256_file(conv.converted_path),
+            })
         else:
             planned_new.append({
                 "src": conv.converted_path, "dst": dst_p, "kind": "rollout",
@@ -1098,6 +1307,8 @@ def _apply_live_locked(
                 needed_dirs.append(p_cwd)
     for item in planned_new:
         needed_dirs.append(item["dst"].parent)
+    for item in planned_ff:
+        needed_dirs.append(item["dst"].parent)
     for _, dst_aux, _ in aux_pairs:
         needed_dirs.append(dst_aux.parent)
 
@@ -1187,19 +1398,26 @@ def _apply_live_locked(
 
     # Back up pre-update rollouts for --update-existing fast-forward threads
     ff_backups: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    planned_ff_by_tid: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    ff_file_records_by_tid: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     planned_ff_records: list[dict[str, Any]] = []
     for idx, item in enumerate(planned_ff):
-        sha_before = sha256_file(item["dst"])
-        bk_rel = _snapshot_backup(item["dst"], f"ff-rollout/{idx}-{item['dst'].name}")
-        ff_backups[item["owner_thread_id"]].append({
-            "path": str(item["dst"]), "backup_rel_path": bk_rel,
-            "sha256_before": sha_before, "sha256_after": item["sha256_after"],
-        })
-        planned_ff_records.append({
+        existed_ff = bool(item.get("existed_before", True))
+        sha_before = sha256_file(item["dst"]) if existed_ff and item["dst"].is_file() else None
+        bk_rel = _snapshot_backup(item["dst"], f"ff-rollout/{idx}-{item['dst'].name}") if existed_ff else None
+        if existed_ff:
+            ff_backups[item["owner_thread_id"]].append({
+                "path": str(item["dst"]), "backup_rel_path": bk_rel,
+                "sha256_before": sha_before, "sha256_after": item["sha256_after"],
+            })
+        rec_ff = {
             "path": str(item["dst"]), "sha256_after": item["sha256_after"], "sha256_before": sha_before,
             "owner_thread_id": item["owner_thread_id"], "owner_project_id": None,
-            "existed_before": True, "backup_rel_path": bk_rel,
-        })
+            "existed_before": existed_ff, "backup_rel_path": bk_rel,
+        }
+        planned_ff_by_tid[item["owner_thread_id"]].append(item)
+        ff_file_records_by_tid[item["owner_thread_id"]].append(rec_ff)
+        planned_ff_records.append(rec_ff)
 
     planned_dl_records: list[dict[str, Any]] = []
     for idx, dl in enumerate(data_loc_writes):
@@ -1287,28 +1505,60 @@ def _apply_live_locked(
         journal["updated_at"] = utc_now_iso()
         write_json_atomic(journal_path, journal)
 
-        # Phase 2: Write rollout & asset files (and fast-forward rollout updates atomically)
+        # Phase 2: Write brand-new rollout & asset files (fast-forward rollouts wait for Phase 3 write-point verification!)
         for idx, item in enumerate(planned_new):
             write_bytes_atomic(item["dst"], item["src"].read_bytes())
             journal["written_files"].append(planned_new_records[idx])
-        for idx, item in enumerate(planned_ff):
-            write_bytes_atomic(item["dst"], item["src"].read_bytes())
-            journal["written_files"].append(planned_ff_records[idx])
         journal["updated_at"] = utc_now_iso()
         write_json_atomic(journal_path, journal)
 
         # Phase 3: Live incremental SQLite merges inside BEGIN IMMEDIATE with pre-commit journal fsync
+        cancelled_ff: dict[str, list[str]] = {}
+        written_ff_records: list[dict[str, Any]] = []
         if "state" in db_targets:
             s_p, d_p, existed, bk = db_targets["state"]
+            target_hist_path = db_targets["thread_history"][1] if "thread_history" in db_targets else None
+
+            def _persist_state_pre_commit(rec: dict[str, Any]) -> None:
+                if cancelled_ff:
+                    journal["planned_files"] = [
+                        fe for fe in journal["planned_files"]
+                        if str(fe.get("owner_thread_id") or "").lower() not in cancelled_ff
+                    ]
+                if written_ff_records:
+                    journal["written_files"].extend(written_ff_records)
+                _persist_sqlite_pre_commit("state", rec)
+
             st_stats, _ = _live_merge_state_db(
                 src_db=s_p, target_db=d_p, existed_before=existed, plans=plans,
                 resolutions=resolutions, converted=converted, provider=provider,
                 target_codex=codex_dst, fast_forward_tids=analysis["fast_forward_tids"],
                 conflicted_tids=analysis["conflicted_tids"],
                 updated_rollouts_by_tid=ff_backups, backup_rel_path=bk,
-                pre_commit_cb=lambda rec: _persist_sqlite_pre_commit("state", rec),
+                target_hist_db=target_hist_path,
+                ff_expected=analysis.get("ff_expected"),
+                planned_ff_by_tid=planned_ff_by_tid,
+                ff_file_records_by_tid=ff_file_records_by_tid,
+                cancelled_ff_out=cancelled_ff,
+                written_ff_records_out=written_ff_records,
+                pre_commit_cb=_persist_state_pre_commit,
             )
             db_results["state"] = st_stats
+
+            if cancelled_ff:
+                segs_by_owner_cancel: dict[str, list[str]] = collections.defaultdict(list)
+                for conv in converted.values():
+                    segs_by_owner_cancel[conv.info.owner_id].append(conv.info.segment_id)
+                for c_tid, c_reasons in sorted(cancelled_ff.items()):
+                    analysis["fast_forward_tids"].discard(c_tid)
+                    analysis["conflicted_tids"].add(c_tid)
+                    analysis["conflicted_sids"].update(segs_by_owner_cancel.get(c_tid, ()))
+                    analysis["thread_conflicts"].append({
+                        "thread_id": c_tid,
+                        "reasons": c_reasons,
+                        "can_fast_forward": False,
+                        "detected_at": "write_verification",
+                    })
 
         if "thread_history" in db_targets:
             s_p, d_p, existed, bk = db_targets["thread_history"]
@@ -1381,7 +1631,7 @@ def _apply_live_locked(
         "backup_dir": str(backup_dir),
         "db_results": db_results,
         "analysis": analysis,
-        "files_planned": len(planned_new) + len(planned_ff),
+        "files_planned": len(planned_new) + len(written_ff_records),
         "files_skipped_identical": skipped_identical,
         "conflict_renames": conflict_renames,
         "recovered_incomplete_runs": len(recovered),

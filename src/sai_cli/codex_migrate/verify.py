@@ -559,12 +559,21 @@ def format_human_summary(result: dict[str, Any]) -> str:
             *(f"  ISSUE:     {issue}" for issue in result.get("issues", [])),
         ])
     elif action == "rollback":
+        header = (
+            f"Rollback PARTIALLY completed (deferred JSONL cleanup while active writer open) from {result['backup_dir']}"
+            if result.get("deferred_jsonl_rollbacks")
+            else f"Rollback completed from {result['backup_dir']}"
+        )
         lines.extend([
-            f"Rollback completed from {result['backup_dir']}",
+            header,
             f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
             f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
             f"  Dirs:      {result['removed_dirs']} empty directories removed",
         ])
+        for item in result.get("deferred_jsonl_rollbacks", []):
+            lines.append(
+                f"  Deferred:  {item['path']} ({item.get('reason', 'active_writer_open')}; re-run rollback after writer closes)"
+            )
     elif action == "run":
         for key in ("export", "upload", "import", "verify"):
             if result.get(key):

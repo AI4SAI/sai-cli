@@ -1838,27 +1838,32 @@ def test_jsonl_index_concurrent_append_preserved_during_apply_and_rollback(
     assert {srv["server_tid"], concurrent_apply_tid, fx["t1_owner"]} <= sess_ids
     assert {srv["server_tid"], concurrent_apply_tid, fx["t1_owner"]} <= hist_ids
 
-    # Also simulate a concurrent append to session_index.jsonl DURING rollback right before os.replace!
-    concurrent_rb_tid = _mk_uuid(651)
-    real_os_replace = jrnl_mod.os.replace
-    rb_injected = {"done": False}
+    # Quiescent rollback must keep the EXACT SAME INODE (never os.replace!) and preserve concurrent appends!
+    sess_ino_before = sess_idx.stat().st_ino
+    hist_ino_before = hist_idx.stat().st_ino
+    concurrent_pre_rb_tid = _mk_uuid(651)
+    with sess_idx.open("ab") as fh:
+        fh.write((json.dumps({"id": concurrent_pre_rb_tid, "thread_name": "Concurrent before rollback", "updated_at": "2026-12-10T19:00:00Z"}) + "\n").encode("utf-8"))
 
-    def _inject_during_rollback_replace(src: Any, dst: Any) -> None:
-        if Path(dst).name == "session_index.jsonl" and not rb_injected["done"]:
-            rb_injected["done"] = True
-            with Path(dst).open("ab") as fh:
-                fh.write((json.dumps({"id": concurrent_rb_tid, "thread_name": "Concurrent during rollback", "updated_at": "2026-12-10T19:00:00Z"}) + "\n").encode("utf-8"))
+    real_os_replace = jrnl_mod.os.replace
+
+    def _forbid_index_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name in {"session_index.jsonl", "history.jsonl"}:
+            raise AssertionError(f"rollback must never os.replace {dst}")
         real_os_replace(src, dst)
 
-    monkeypatch.setattr(jrnl_mod.os, "replace", _inject_during_rollback_replace)
+    monkeypatch.setattr(jrnl_mod.os, "replace", _forbid_index_replace)
 
     rb = cm.rollback_migration(Path(applied["backup_dir"]))
     assert rb["ok"] is True
-    assert rb_injected["done"] is True
+    assert rb["complete"] is True
+    assert rb["deferred_jsonl_rollbacks"] == []
+    assert sess_idx.stat().st_ino == sess_ino_before
+    assert hist_idx.stat().st_ino == hist_ino_before
 
     sess_after_rb = [json.loads(line) for line in sess_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
     hist_after_rb = [json.loads(line) for line in hist_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert {o["id"] for o in sess_after_rb} == {srv["server_tid"], concurrent_apply_tid, concurrent_rb_tid}
+    assert {o["id"] for o in sess_after_rb} == {srv["server_tid"], concurrent_apply_tid, concurrent_pre_rb_tid}
     assert {o["session_id"] for o in hist_after_rb} == {srv["server_tid"], concurrent_apply_tid}
 
 
@@ -1980,6 +1985,252 @@ def test_update_existing_preserves_target_modified_title_and_reports_conflict(tm
         assert tconn2.execute("SELECT title FROM threads WHERE id = ?", (t1_tid,)).fetchone()[0] == "Server Custom POI_ISO Title"
     finally:
         tconn2.close()
+
+
+# ---------------------------------------------------------------------------
+# Targeted synthetic active-writer regressions for GPT v3 Round 4 findings
+# ---------------------------------------------------------------------------
+
+
+def test_update_existing_write_point_reverification_cancels_on_live_rollout_or_title_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active-writer 1: rollout append or title edit AFTER fast-forward analysis must cancel fast-forward & report conflict."""
+    from sai_cli.codex_migrate import importer as imp_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    target_codex = target_home / ".codex"
+    target_agents = target_home / ".agents" / "skills"
+    project_root = target_home / "research" / "projects"
+
+    bundle_v1 = tmp_path / "v1.zip"
+    cm.export_codex(output_path=bundle_v1, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    imp1 = cm.import_codex(
+        bundle_path=bundle_v1, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert imp1["ok"] is True
+
+    # Source adds a clean new turn to 3 threads: t1_owner, SpatialRNA, and CryoEM_Map
+    t1_tid = fx["t1_owner"]
+    spatial_tid = fx["proj_thread_ids"]["SpatialRNA"]
+    cryo_tid = fx["proj_thread_ids"]["CryoEM_Map"]
+
+    def _append_src_turn(seg_id: str, owner_tid: str, turn_id: str, ordinal: int, text: str, ts_val: int) -> None:
+        seg_p = next((fx["codex_home"] / "sessions").rglob(f"*{seg_id}.jsonl"))
+        old_sz = seg_p.stat().st_size
+        rec = (
+            json.dumps(
+                {
+                    "timestamp": "2026-12-03T10:00:00Z", "ordinal": ordinal, "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+                separators=(",", ":"),
+            ) + "\n"
+        ).encode("utf-8")
+        with seg_p.open("ab") as fh:
+            fh.write(rec)
+        new_sz = seg_p.stat().st_size
+        sc = sqlite3.connect(str(fx["codex_home"] / "state_5.sqlite"))
+        sc.execute("UPDATE threads SET updated_at = ?, tokens_used = 600 WHERE id = ?", (ts_val, owner_tid))
+        sc.commit()
+        sc.close()
+        hc = sqlite3.connect(str(fx["codex_home"] / "thread_history_1.sqlite"))
+        hc.execute("INSERT INTO thread_turns VALUES (?, ?, ?, 'completed', ?, ?, ?)", (seg_id, turn_id, ordinal, old_sz, ordinal, new_sz))
+        hc.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset = ?, next_rollout_ordinal = ? WHERE thread_id = ?", (new_sz, ordinal + 1, seg_id))
+        hc.commit()
+        hc.close()
+
+    _append_src_turn(fx["t1_seg2"], t1_tid, "turn-3", 8, "Source turn for t1", 800)
+    _append_src_turn(spatial_tid, spatial_tid, "t1", 2, "Source turn for SpatialRNA", 801)
+    _append_src_turn(cryo_tid, cryo_tid, "t1", 2, "Source turn for CryoEM_Map", 802)
+
+    bundle_v2 = tmp_path / "v2.zip"
+    cm.export_codex(output_path=bundle_v2, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # Hook AFTER _analyze_live_target has decided all 3 threads can fast-forward, BEFORE writes execute:
+    # - Active writer appends a live message to target t1_seg2 rollout!
+    # - Active writer renames SpatialRNA's title in target state_5.sqlite!
+    # - CryoEM_Map stays untouched and should still cleanly fast-forward!
+    real_analyze = imp_mod._analyze_live_target
+    target_t1_seg2 = next((target_codex / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
+    target_spatial_seg = next((target_codex / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+    target_cryo_seg = next((target_codex / "sessions").rglob(f"*{cryo_tid}.jsonl"))
+    race_injected = {"done": False}
+
+    def _analyze_then_active_writer_mutates(**kwargs: Any) -> dict[str, Any]:
+        res = real_analyze(**kwargs)
+        if not race_injected["done"]:
+            race_injected["done"] = True
+            assert {t1_tid, spatial_tid, cryo_tid} <= res["fast_forward_tids"]
+            with target_t1_seg2.open("ab") as fh:
+                fh.write((json.dumps({"timestamp": "2026-12-11T00:00:00Z", "ordinal": 8, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Live active writer msg on t1"}]}}) + "\n").encode("utf-8"))
+            tc = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+            tc.execute("UPDATE threads SET title = 'Live Concurrent SpatialRNA Title' WHERE id = ?", (spatial_tid,))
+            tc.commit()
+            tc.close()
+        return res
+
+    monkeypatch.setattr(imp_mod, "_analyze_live_target", _analyze_then_active_writer_mutates)
+
+    re_ff = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert race_injected["done"] is True
+    assert re_ff["ok"] is True
+    assert re_ff["has_conflicts"] is True
+    assert re_ff["threads_updated"] == [cryo_tid]
+
+    conflicts_by_tid = {c["thread_id"]: c for c in re_ff["thread_conflicts"]}
+    assert set(conflicts_by_tid) == {t1_tid, spatial_tid}
+    assert conflicts_by_tid[t1_tid]["can_fast_forward"] is False
+    assert "concurrent_target_rollout_changed" in conflicts_by_tid[t1_tid]["reasons"]
+    assert conflicts_by_tid[spatial_tid]["can_fast_forward"] is False
+    assert "concurrent_target_metadata_changed" in conflicts_by_tid[spatial_tid]["reasons"]
+    assert "target_title_modified" in conflicts_by_tid[spatial_tid]["reasons"]
+
+    # Verify target's live work was 100% preserved, zero clobbering, zero orphan turns in thread_history!
+    assert "Live active writer msg on t1" in target_t1_seg2.read_text(encoding="utf-8")
+    assert "Source turn for t1" not in target_t1_seg2.read_text(encoding="utf-8")
+    assert "Source turn for SpatialRNA" not in target_spatial_seg.read_text(encoding="utf-8")
+    assert "Source turn for CryoEM_Map" in target_cryo_seg.read_text(encoding="utf-8")
+
+    tc = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        assert tc.execute("SELECT title FROM threads WHERE id = ?", (spatial_tid,)).fetchone()[0] == "Live Concurrent SpatialRNA Title"
+        assert tc.execute("SELECT updated_at FROM threads WHERE id = ?", (t1_tid,)).fetchone()[0] < 800
+        assert tc.execute("SELECT updated_at FROM threads WHERE id = ?", (cryo_tid,)).fetchone()[0] == 802
+    finally:
+        tc.close()
+
+    hc = sqlite3.connect(str(target_codex / "thread_history_1.sqlite"))
+    try:
+        assert hc.execute("SELECT count(*) FROM thread_turns WHERE thread_id = ? AND turn_id = 'turn-3'", (fx["t1_seg2"],)).fetchone()[0] == 0
+        assert hc.execute("SELECT count(*) FROM thread_turns WHERE thread_id = ? AND turn_id = 't1'", (spatial_tid,)).fetchone()[0] == 0
+        assert hc.execute("SELECT count(*) FROM thread_turns WHERE thread_id = ? AND turn_id = 't1'", (cryo_tid,)).fetchone()[0] == 1
+    finally:
+        hc.close()
+
+    # Also test microsecond O_APPEND race right BEFORE os.write inside _apply_fast_forward_rollouts_checked!
+    monkeypatch.setattr(imp_mod, "_analyze_live_target", real_analyze)
+    _append_src_turn(cryo_tid, cryo_tid, "t2", 3, "Source turn 2 for CryoEM_Map", 900)
+    bundle_v3 = tmp_path / "v3.zip"
+    cm.export_codex(output_path=bundle_v3, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    real_write_all_fd = imp_mod._write_all_fd
+    micro_race = {"done": False}
+
+    def _race_right_before_fd_write(fd: int, data: bytes) -> None:
+        if not micro_race["done"] and b"Source turn 2 for CryoEM_Map" in data:
+            micro_race["done"] = True
+            with target_cryo_seg.open("ab") as fh:
+                fh.write((json.dumps({"timestamp": "2026-12-11T01:00:00Z", "ordinal": 3, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Micro-race live CryoEM msg"}]}}) + "\n").encode("utf-8"))
+        real_write_all_fd(fd, data)
+
+    monkeypatch.setattr(imp_mod, "_write_all_fd", _race_right_before_fd_write)
+    re_micro = cm.import_codex(
+        bundle_path=bundle_v3, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert micro_race["done"] is True
+    assert cryo_tid not in re_micro["threads_updated"]
+    assert any(c["thread_id"] == cryo_tid and "concurrent_target_rollout_changed" in c["reasons"] for c in re_micro["thread_conflicts"])
+    cryo_text = target_cryo_seg.read_text(encoding="utf-8")
+    assert "Micro-race live CryoEM msg" in cryo_text
+    assert "Source turn 2 for CryoEM_Map" not in cryo_text
+
+
+def test_rollback_with_surviving_open_index_writer_preserves_inode_and_visibility(tmp_path: Path) -> None:
+    """Active-writer 2: rollback must never replace session_index/history inode while a surviving writer holds an open FD."""
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    srv = _seed_existing_target_server(target_home)
+    target_codex = srv["target_codex"]
+    project_root = target_home / "research" / "projects"
+
+    sess_idx = target_codex / "session_index.jsonl"
+    sess_idx.write_text(
+        json.dumps({"id": srv["server_tid"], "thread_name": "Initial server chat", "updated_at": "2026-12-01T00:00:01Z"}) + "\n",
+        encoding="utf-8",
+    )
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    applied = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert applied["ok"] is True
+
+    orig_inode = sess_idx.stat().st_ino
+    surviving_tid_after_rb = _mk_uuid(660)
+
+    # Launch a real separate writer process holding session_index.jsonl open in 'ab' mode across rollback!
+    writer_script = (
+        "import json, sys\n"
+        "p, tid = sys.argv[1], sys.argv[2]\n"
+        "fh = open(p, 'ab')\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "fh.write((json.dumps({'id': tid, 'thread_name': 'Appended after rollback via surviving FD', 'updated_at': '2026-12-11T02:00:00Z'}) + '\\n').encode('utf-8'))\n"
+        "fh.flush()\n"
+        "fh.close()\n"
+        "sys.stdout.write('DONE\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", writer_script, str(sess_idx), surviving_tid_after_rb],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "READY"
+
+        # Execute rollback while the separate process holds an open 'ab' FD on session_index.jsonl!
+        rb1 = cm.rollback_migration(Path(applied["backup_dir"]))
+        assert rb1["ok"] is False
+        assert rb1["complete"] is False
+        assert rb1["status"] == "partially_rolled_back"
+        assert len(rb1["deferred_jsonl_rollbacks"]) == 1
+        defer = rb1["deferred_jsonl_rollbacks"][0]
+        assert Path(defer["path"]).resolve() == sess_idx.resolve()
+        assert defer["reason"] == "active_writer_open"
+        assert proc.pid in defer["writer_pids"]
+        assert sess_idx.stat().st_ino == orig_inode  # inode NEVER replaced!
+
+        # Tell surviving writer to append AFTER rollback returned and then exit!
+        proc.stdin.write("WRITE\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "DONE"
+        proc.wait(timeout=10)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # Surviving writer's post-rollback append MUST be 100% visible when reading session_index.jsonl by path!
+    lines_after_write = [json.loads(ln) for ln in sess_idx.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert surviving_tid_after_rb in {o["id"] for o in lines_after_write}
+
+    # Now that the writer closed, re-running rollback completes cleanly on the SAME INODE while keeping surviving_tid_after_rb!
+    rb2 = cm.rollback_migration(Path(applied["backup_dir"]))
+    assert rb2["ok"] is True
+    assert rb2["complete"] is True
+    assert rb2["status"] == "rolled_back"
+    assert rb2["deferred_jsonl_rollbacks"] == []
+    assert sess_idx.stat().st_ino == orig_inode
+
+    final_lines = [json.loads(ln) for ln in sess_idx.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert {o["id"] for o in final_lines} == {srv["server_tid"], surviving_tid_after_rb}
+
 
 
 

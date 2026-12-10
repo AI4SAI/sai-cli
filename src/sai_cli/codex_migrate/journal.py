@@ -6,7 +6,9 @@ import collections
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,6 @@ from .common import (
     JOURNAL_SCHEMA,
     MigrationError,
     acquire_migration_lock,
-    append_jsonl_lines,
     assert_path_within_roots,
     assert_safe_rel_path,
     is_link_or_reparse,
@@ -544,89 +545,226 @@ def _merge_journal_phase_lists(journal: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _rollback_jsonl_file_concurrent_safe(
+def _find_open_file_handles(
+    jp: Path,
+    *,
+    ignore_self_fds: set[int] | None = None,
+    writable_only: bool = True,
+) -> tuple[list[tuple[int, int]], bool]:
+    """Detect open file descriptors referencing jp's exact (st_dev, st_ino). Returns (handles, verified)."""
+    skip_fds = ignore_self_fds or set()
+    try:
+        target_st = jp.stat()
+    except OSError:
+        return [], False
+    target_key = (target_st.st_dev, target_st.st_ino)
+    my_pid = os.getpid()
+
+    if Path("/proc/self/fd").is_dir():
+        found: list[tuple[int, int]] = []
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            return [], False
+        for pid_str in proc_entries:
+            if not pid_str.isdigit():
+                continue
+            pid = int(pid_str)
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fd_names = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd_str in fd_names:
+                if not fd_str.isdigit():
+                    continue
+                fd_num = int(fd_str)
+                if pid == my_pid and fd_num in skip_fds:
+                    continue
+                try:
+                    fst = os.stat(f"{fd_dir}/{fd_str}")
+                except OSError:
+                    continue
+                if (fst.st_dev, fst.st_ino) != target_key:
+                    continue
+                if writable_only:
+                    is_writable = True
+                    try:
+                        with open(f"/proc/{pid}/fdinfo/{fd_str}", encoding="utf-8") as info_fh:
+                            for line in info_fh:
+                                if line.startswith("flags:"):
+                                    flags = int(line.split(":", 1)[1].strip(), 8)
+                                    is_writable = (flags & 0o3) in (1, 2)
+                                    break
+                    except (OSError, ValueError):
+                        is_writable = True
+                    if not is_writable:
+                        continue
+                found.append((pid, fd_num))
+        return found, True
+
+    if os.name != "nt" and shutil.which("lsof"):
+        try:
+            proc = subprocess.run(
+                ["lsof", "-F", "pfa", "--", str(jp)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except Exception:
+            return [], False
+        found_lsof: list[tuple[int, int]] = []
+        cur_pid: int | None = None
+        cur_fd: int | None = None
+        for line in proc.stdout.splitlines():
+            if not line:
+                continue
+            tag, val = line[0], line[1:]
+            if tag == "p" and val.isdigit():
+                cur_pid = int(val)
+                cur_fd = None
+            elif tag == "f":
+                cur_fd = int(val) if val.isdigit() else None
+            elif tag == "a" and cur_pid is not None and cur_fd is not None:
+                if cur_pid == my_pid and cur_fd in skip_fds:
+                    continue
+                if writable_only and val not in {"w", "u"}:
+                    continue
+                found_lsof.append((cur_pid, cur_fd))
+        return found_lsof, True
+
+    return [], False
+
+
+def _rollback_jsonl_file_same_inode(
     jp: Path,
     removable_counts: collections.Counter[str],
     *,
     existed_before: bool,
-) -> str:
-    """Remove only our appended JSONL lines while preserving any concurrent appends before/during replace."""
-    old_fh = jp.open("rb")
+) -> tuple[str, dict[str, Any] | None]:
+    """Remove only our appended JSONL lines without ever replacing the inode or harming live writers.
+
+    If any live process holds a writable descriptor open on jp, defer cleanly without touching jp so
+    every subsequent append on that surviving descriptor stays 100% visible at path jp.
+    """
+    pending_count = sum(removable_counts.values())
+    writers, _ = _find_open_file_handles(jp, writable_only=True)
+    if writers:
+        return (
+            "deferred",
+            {
+                "path": str(jp),
+                "reason": "active_writer_open",
+                "writer_pids": sorted({p for p, _ in writers}),
+                "pending_line_count": pending_count,
+            },
+        )
+
+    fh = jp.open("r+b")
+    my_fd = fh.fileno()
     try:
-        raw_lines = old_fh.read().splitlines(keepends=True)
-        kept_rev: list[bytes] = []
-        changed = False
-        remaining = collections.Counter(removable_counts)
-        for raw in reversed(raw_lines):
-            s = raw.strip()
-            if s:
-                digest = hashlib.sha256(s).hexdigest()
-                if remaining[digest] > 0:
-                    remaining[digest] -= 1
-                    changed = True
+        writers2, _ = _find_open_file_handles(jp, ignore_self_fds={my_fd}, writable_only=True)
+        if writers2:
+            return (
+                "deferred",
+                {
+                    "path": str(jp),
+                    "reason": "active_writer_open",
+                    "writer_pids": sorted({p for p, _ in writers2}),
+                    "pending_line_count": pending_count,
+                },
+            )
+
+        for attempt in range(2):
+            fh.seek(0)
+            raw_bytes = fh.read()
+            orig_size = len(raw_bytes)
+            raw_lines = raw_bytes.splitlines(keepends=True)
+
+            kept_rev: list[bytes] = []
+            changed = False
+            remaining = collections.Counter(removable_counts)
+            for raw in reversed(raw_lines):
+                s = raw.strip()
+                if s:
+                    digest = hashlib.sha256(s).hexdigest()
+                    if remaining[digest] > 0:
+                        remaining[digest] -= 1
+                        changed = True
+                        continue
+                kept_rev.append(raw)
+            if not changed:
+                return "unchanged", None
+
+            kept_bytes = b"".join(reversed(kept_rev))
+            writers3, _ = _find_open_file_handles(jp, ignore_self_fds={my_fd}, writable_only=True)
+            if writers3:
+                return (
+                    "deferred",
+                    {
+                        "path": str(jp),
+                        "reason": "active_writer_open",
+                        "writer_pids": sorted({p for p, _ in writers3}),
+                        "pending_line_count": pending_count,
+                    },
+                )
+            cur_size = os.fstat(my_fd).st_size
+            if cur_size != orig_size:
+                if attempt == 0:
                     continue
-            kept_rev.append(raw)
-        if not changed:
-            return "unchanged"
+                return (
+                    "deferred",
+                    {
+                        "path": str(jp),
+                        "reason": "concurrent_writes_in_progress",
+                        "writer_pids": [],
+                        "pending_line_count": pending_count,
+                    },
+                )
 
-        kept_bytes = b"".join(reversed(kept_rev))
-        tail = old_fh.read()
-        if tail:
-            if kept_bytes and not kept_bytes.endswith(b"\n"):
-                kept_bytes += b"\n"
-            kept_bytes += tail
+            if not kept_bytes and not existed_before:
+                any_handles, verified_any = _find_open_file_handles(
+                    jp, ignore_self_fds={my_fd}, writable_only=False
+                )
+                if any_handles:
+                    return (
+                        "deferred",
+                        {
+                            "path": str(jp),
+                            "reason": "active_handle_open",
+                            "writer_pids": sorted({p for p, _ in any_handles}),
+                            "pending_line_count": pending_count,
+                        },
+                    )
+                if verified_any:
+                    fh.close()
+                    jp.unlink(missing_ok=True)
+                    return "removed", None
 
-        if not kept_bytes and not existed_before:
-            if os.name == "nt":
-                old_fh.close()
-                jp.unlink(missing_ok=True)
-                return "removed"
-            jp.unlink(missing_ok=True)
-            late_tail = old_fh.read()
-            old_fh.close()
-            if late_tail:
-                append_jsonl_lines(jp, late_tail.splitlines(keepends=True))
-                return "restored"
-            return "removed"
+            # Rewrite strictly IN-PLACE on the SAME inode (never os.replace!) so no open handle is ever orphaned.
+            fh.seek(0)
+            fh.write(kept_bytes)
+            fh.truncate(len(kept_bytes))
+            fh.flush()
+            try:
+                os.fsync(my_fd)
+            except OSError:
+                pass
+            return "restored", None
 
-        tmp = jp.with_name(f".{jp.name}.rb-{os.getpid()}")
-        try:
-            with tmp.open("wb") as tfh:
-                tfh.write(kept_bytes)
-                extra_tail = old_fh.read()
-                if extra_tail:
-                    if kept_bytes and not kept_bytes.endswith(b"\n"):
-                        tfh.write(b"\n")
-                    tfh.write(extra_tail)
-                tfh.flush()
-                try:
-                    os.fsync(tfh.fileno())
-                except OSError:
-                    pass
-            if os.name == "nt":
-                old_fh.close()
-                os.replace(tmp, jp)
-            else:
-                os.replace(tmp, jp)
-                try:
-                    dir_fd = os.open(str(jp.parent), os.O_RDONLY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-                except OSError:
-                    pass
-                late_tail = old_fh.read()
-                old_fh.close()
-                if late_tail:
-                    append_jsonl_lines(jp, late_tail.splitlines(keepends=True))
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
-        return "restored"
+        return (
+            "deferred",
+            {
+                "path": str(jp),
+                "reason": "concurrent_writes_in_progress",
+                "writer_pids": [],
+                "pending_line_count": pending_count,
+            },
+        )
     finally:
-        if not old_fh.closed:
-            old_fh.close()
+        if not fh.closed:
+            fh.close()
 
 
 def _execute_rollback_locked(
@@ -663,6 +801,8 @@ def _execute_rollback_locked(
                 removed_files += 1
 
     # Surgically remove only our unmodified added lines from session_index.jsonl / history.jsonl
+    # without ever replacing their inode or dropping writes from a surviving open writer handle.
+    deferred_jsonl: list[dict[str, Any]] = []
     for jentry in data["jsonl_appends"]:
         jp = assert_path_within_roots(Path(jentry["path"]), allowed_roots)
         if not jp.is_file():
@@ -674,13 +814,15 @@ def _execute_rollback_locked(
         )
         if not removable_counts:
             continue
-        outcome = _rollback_jsonl_file_concurrent_safe(
+        outcome, defer_info = _rollback_jsonl_file_same_inode(
             jp, removable_counts, existed_before=bool(jentry.get("existed_before", True))
         )
         if outcome == "removed":
             removed_files += 1
         elif outcome == "restored":
             restored_files += 1
+        elif outcome == "deferred" and defer_info is not None:
+            deferred_jsonl.append(defer_info)
 
     # Surgically remove unmodified created files & restore unmodified replaced files
     for fentry in data["files"]:
@@ -745,12 +887,16 @@ def _execute_rollback_locked(
             except OSError:
                 pass
 
-    journal["status"] = final_status
+    effective_status = "partially_rolled_back" if deferred_jsonl else final_status
+    journal["status"] = effective_status
+    journal["deferred_jsonl_rollbacks"] = deferred_jsonl
     journal["updated_at"] = utc_now_iso()
     write_json_atomic(journal_path, journal)
 
     return {
-        "ok": True,
+        "ok": len(deferred_jsonl) == 0,
+        "complete": len(deferred_jsonl) == 0,
+        "status": effective_status,
         "action": "rollback",
         "backup_dir": str(bdir),
         "rolled_back_threads": removed_threads,
@@ -761,6 +907,7 @@ def _execute_rollback_locked(
         "preserved_post_migration_threads": sorted(post_migration_threads),
         "preserved_modified_files": sorted(preserved_files),
         "preserved_projects": sorted(preserved_projects),
+        "deferred_jsonl_rollbacks": deferred_jsonl,
     }
 
 
