@@ -415,9 +415,12 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     _add_connection_arguments(directories, suppress_defaults=True)
     directories.add_argument("--limit", type=int, default=50, help="maximum rows in one page (1-100)")
     directories.add_argument("--cursor", help="next cursor returned by the previous page")
+    directories.add_argument("--example", choices=("conda",),
+                             help="show a shared read-only Conda workflow for your authorized organization share (--format table)")
     _add_format_argument(directories)
     _operation(directories, source="portal", scopes=("sai.ssh.mounts.read",),
-               notes=("Directory metadata and current permissions; actions do not establish funding or execution readiness.",))
+               notes=("Directory metadata and current permissions; actions do not establish funding or execution readiness.",
+                      "Use --example conda --format table to render a versioned read-only Conda workflow (with conda create --copy) for authorized org_share roots while keeping caches and writable files in personal storage."))
     local_quota = storage_commands.add_parser("local-quota", help="read this path's native Lustre project quota without Portal login")
     local_quota.add_argument("path", nargs="?", default=".", help="local file or directory (default: current directory)")
     local_quota.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help="native read deadline in seconds (default: 10)")
@@ -935,6 +938,8 @@ def main(
         requested_scopes: tuple[str, ...] = ()
         if args.command == "account" and args.account_command == "defaults" and args.select is not None and output_format != "table":
             raise ConfigError("--select previews a named account change; use --format table")
+        if args.command == "storage" and args.storage_command == "directories" and args.example is not None and output_format != "table":
+            raise ConfigError("--example renders human usage guidance; use --format table")
         if args.command == "auth" and args.auth_command == "login" and args.authorization_path:
             from .discovery import authorization_scopes
             if args.resume:
@@ -1118,8 +1123,25 @@ def main(
             if args.cluster is not None:
                 raise ConfigError("storage reads are site-scoped and do not accept --cluster")
             if args.storage_command == "directories":
-                from .file_workspaces import render_directories
+                from .file_workspaces import authorized_org_shares, render_directories, render_shared_conda_example
                 result = client.file_workspaces(site_id=settings.site_id, limit=args.limit, cursor=args.cursor)
+                if args.example == "conda":
+                    collected = list(result.values["items"])
+                    seen = {row["workspace_ref"] for row in collected}
+                    next_cursor = result.values["next_cursor"]
+                    pages = 1
+                    while args.cursor is None and not authorized_org_shares(collected) and next_cursor is not None and pages < 10:
+                        page = client.file_workspaces(site_id=settings.site_id, limit=args.limit, cursor=next_cursor)
+                        for row in page.values["items"]:
+                            if row["workspace_ref"] not in seen:
+                                seen.add(row["workspace_ref"])
+                                collected.append(row)
+                        next_cursor = page.values["next_cursor"]
+                        pages += 1
+                    output.write(render_shared_conda_example(
+                        collected, site_id=settings.site_id, next_cursor=next_cursor,
+                        args=args, limit=args.limit, explicit_page=args.cursor is not None))
+                    return 0
                 output.write(render_json(result.as_dict()) if output_format == "json" else
                     render_directories(result, args=args, limit=args.limit))
                 return 0

@@ -5,6 +5,7 @@ from argparse import Namespace
 from copy import deepcopy
 from dataclasses import dataclass
 import re
+import shlex
 from typing import Any
 from unicodedata import combining, east_asian_width
 
@@ -87,15 +88,23 @@ class FileWorkspaces:
         return deepcopy(self.values)
 
 
-def render_directories(result: FileWorkspaces, *, args: Namespace | None = None, limit: int = 50) -> str:
-    def visible(value: str) -> str:
-        return terminal_log(value).replace("\n", r"\n").replace("\t", r"\t")
+def _visible(value: str) -> str:
+    return terminal_log(value).replace("\n", r"\n").replace("\t", r"\t")
 
+
+def authorized_org_shares(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        row for row in items
+        if row["kind"] == "org_share" and row["actions"]["browse"]["allowed"]
+    ]
+
+
+def render_directories(result: FileWorkspaces, *, args: Namespace | None = None, limit: int = 50) -> str:
     def width(value: str) -> int:
         return sum(0 if combining(char) else 2 if east_asian_width(char) in {"W", "F"} else 1 for char in value)
 
     def name(value: str) -> str:
-        value = visible(value)
+        value = _visible(value)
         if width(value) <= 40:
             return value
         count, clipped = 0, []
@@ -107,14 +116,110 @@ def render_directories(result: FileWorkspaces, *, args: Namespace | None = None,
         return "".join(clipped) + "..."
 
     rows = [("Name", "Access", "Path"), *((name(row["label"]),
-             "Read/write" if row["role"] == "write" else "Read", visible(row["path"]))
+             "Read/write" if row["role"] == "write" else "Read", _visible(row["path"]))
             for row in result.values["items"])]
     name_width = max(width(row[0]) for row in rows)
     lines = [_line(row, [name_width-width(row[0])+len(row[0]), 10, 0]) for row in rows]
     if not result.values["items"]:
         lines.append("No directories on this page.")
+    current_cursor = getattr(args, "cursor", None)
+    if authorized_org_shares(result.values["items"]):
+        example_words = ["storage", "directories", "--site", result.values["site_id"], "--limit", str(limit)]
+        if current_cursor is not None:
+            example_words += ["--cursor", current_cursor]
+        example_words += ["--example", "conda"]
+        example_cmd = follow_up_command(args, *example_words)
+        lines.append("Shared Conda example: " + _visible(example_cmd))
     if result.values["next_cursor"] is not None:
         command = follow_up_command(args, "storage", "directories", "--site", result.values["site_id"],
             "--limit", str(limit), "--cursor", result.values["next_cursor"])
-        lines.append("Next page: " + visible(command))
+        lines.append("Next page: " + _visible(command))
+    return "\n".join(lines) + "\n"
+
+
+def render_shared_conda_example(
+    items: list[dict[str, Any]],
+    *,
+    site_id: str,
+    next_cursor: str | None = None,
+    args: Namespace | None = None,
+    limit: int = 50,
+    explicit_page: bool = False,
+) -> str:
+    shares = authorized_org_shares(items)
+    lines: list[str] = []
+    if not shares:
+        if explicit_page or next_cursor is not None:
+            lines.append("No authorized organization share on this page.")
+            if next_cursor is not None:
+                command = follow_up_command(
+                    args,
+                    "storage",
+                    "directories",
+                    "--site",
+                    site_id,
+                    "--limit",
+                    str(limit),
+                    "--cursor",
+                    next_cursor,
+                    "--example",
+                    "conda",
+                )
+                lines.append("Next page: " + _visible(command))
+        else:
+            lines.append("No authorized organization share is available at this site.")
+        return "\n".join(lines) + "\n"
+
+    for index, share in enumerate(shares):
+        if index > 0:
+            lines.append("")
+        clean_path = _visible(share["path"].rstrip("/"))
+        conda_root = shlex.quote(f"{clean_path}/conda")
+        envs_root = shlex.quote(f"{clean_path}/conda/envs")
+        env_prefix = f"{clean_path}/conda/envs/app-v1"
+        quoted_env = shlex.quote(env_prefix)
+        quoted_py = shlex.quote(f"{env_prefix}/bin/python")
+        can_write = share["role"] == "write" and share["actions"]["edit"]["allowed"]
+        access = "Read/write" if can_write else "Read (requires a share maintainer with write access to publish)"
+        maintainer_heading = (
+            "Maintainer (publish a copied read-only version inheriting the share group):"
+            if can_write
+            else f"Maintainer (requires write access to {clean_path}):"
+        )
+        lines.extend(
+            [
+                f"Shared Conda workflow · {_visible(share['label'])} ({clean_path}) · access: {access}",
+                maintainer_heading,
+                '  export CONDA_PKGS_DIRS="$HOME/.conda/pkgs" PIP_CACHE_DIR="$HOME/.cache/pip"',
+                f"  mkdir -p {envs_root} && chmod u+rwx,g+rx,g-w,o-rwx {conda_root} {envs_root}",
+                f"  conda create --yes --copy --override-channels -c conda-forge --prefix {quoted_env} python=3.11",
+                f"  {quoted_py} -m compileall -q {quoted_env}",
+                f"  chmod -R u+rX,g+rX,a-w,o-rwx {quoted_env}",
+                "Member (activate by canonical path; caches and user writes stay personal):",
+                '  export CONDA_PKGS_DIRS="$HOME/.conda/pkgs" CONDA_ENVS_DIRS="$HOME/.conda/envs"',
+                '  export PIP_CACHE_DIR="$HOME/.cache/pip" PYTHONUSERBASE="$HOME/.local"',
+                f"  conda activate {quoted_env}",
+            ]
+        )
+
+    lines.append(
+        "Use --copy so sealing the shared prefix never alters personal cache inodes or drops the share group; "
+        "keep package caches ($HOME/.conda/pkgs, $HOME/.cache/pip), --user installs ($HOME/.local) "
+        "and job outputs in your writable personal or project directory."
+    )
+    if next_cursor is not None:
+        command = follow_up_command(
+            args,
+            "storage",
+            "directories",
+            "--site",
+            site_id,
+            "--limit",
+            str(limit),
+            "--cursor",
+            next_cursor,
+            "--example",
+            "conda",
+        )
+        lines.append("Next page: " + _visible(command))
     return "\n".join(lines) + "\n"

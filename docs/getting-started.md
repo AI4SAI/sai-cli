@@ -107,6 +107,22 @@ your computing account choices and existing site application receipts. Neither
 changes your default. A published site may still require access authorization;
 listing it does not grant access or prove spare capacity.
 
+To list your authorized directory roots or generate a copyable read-only shared
+Conda workflow for an organization share you can access:
+
+```bash
+sai storage directories --site site-a --format table
+sai storage directories --site site-a --example conda --format table
+```
+
+The example uses the canonical `/org/<org>/share` path returned for your account,
+shows how a maintainer publishes a copied (`conda create --copy`) versioned
+read-only Conda prefix inheriting the share's group without hard-linking personal
+cache files, and shows how members activate it directly while keeping package
+caches (`$HOME/.conda/pkgs`, `$HOME/.cache/pip`) and user writes in personal
+storage. Users without access to an organization share are not offered that
+directory.
+
 With the paired site-connection service, remote native reads also use your site
 choice to obtain its cluster and published gateway address:
 
