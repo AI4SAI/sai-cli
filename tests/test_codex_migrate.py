@@ -2984,6 +2984,173 @@ def test_isolated_restore_to_wal_zero_source_write_umask0002_permissions_and_det
         os.umask(old_umask)
 
 
+def test_isolated_restore_to_wal_reclaimed_between_stat_and_hash_retries_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First-sample WAL FileNotFoundError boundary:
+    1) When the last SQLite connection closes and reclaims -wal right between initial stat and sha256_file,
+       --restore-to catches the transient FileNotFoundError inside the retry loop and succeeds once stable.
+    2) When -wal keeps vanishing across all retries, --restore-to cleans up every created dir/file (restoring
+       a pre-created empty target dir to empty and deleting a tool-created target dir), exits cleanly with
+       status=deferred_source_changed (never exit 7 internal_error), and re-running the exact same CLI command
+       on the same directory succeeds (never exit 2 restore_target_not_empty).
+    """
+    from sai_cli.codex_migrate import journal as jrnl_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    pemeta_tid = fx["proj_thread_ids"]["PEmeta"]
+
+    # ---- Case 1: One-time WAL reclamation right between first stat and hash -> retry succeeds! ----
+    home_once = tmp_path / "srv_wal_once"
+    srv_once = _seed_existing_target_server(home_once)
+    codex_once = srv_once["target_codex"]
+    app_once = cm.import_codex(
+        bundle_path=bundle,
+        apply=True,
+        target_codex_home=codex_once,
+        target_agents_skills_dir=home_once / ".agents" / "skills",
+        project_root=home_once / "research" / "projects",
+        provider="sai",
+    )
+    assert app_once["ok"] is True
+
+    wal_conn = sqlite3.connect(str(codex_once / "state_5.sqlite"))
+    real_sha256 = jrnl_mod.sha256_file
+    reclaimed_once = {"fired": False, "closed": False}
+    try:
+        assert wal_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+        wal_conn.execute("UPDATE threads SET title = 'Committed Before WAL Close' WHERE id = ?", (pemeta_tid,))
+        wal_conn.commit()
+        assert (codex_once / "state_5.sqlite-wal").is_file()
+
+        def _reclaim_wal_before_first_hash(path: Path) -> str:
+            if not reclaimed_once["fired"] and path.name == "state_5.sqlite-wal":
+                reclaimed_once["fired"] = True
+                wal_conn.close()
+                reclaimed_once["closed"] = True
+                assert not path.exists()
+            return real_sha256(path)
+
+        monkeypatch.setattr(jrnl_mod, "sha256_file", _reclaim_wal_before_first_hash)
+        iso_once = tmp_path / "iso_wal_once"
+        out1, err1 = StringIO(), StringIO()
+        rc1 = sai_main(
+            ["migrate", "codex", "rollback", str(app_once["backup_dir"]), "--restore-to", str(iso_once)],
+            environ={"PATH": os.environ.get("PATH", "")},
+            stdout=out1,
+            stderr=err1,
+        )
+        assert rc1 == 0, out1.getvalue() + err1.getvalue()
+        assert reclaimed_once["fired"] is True
+        res1 = json.loads(out1.getvalue())
+        assert res1["ok"] is True
+        assert res1["complete"] is True
+        assert res1["status"] == "restored_to_isolated_copy"
+        assert res1["live_target_modified"] is False
+        assert res1["preserved_modified_threads"] == [pemeta_tid]
+
+        ic1 = sqlite3.connect(str(Path(res1["restored_codex_home"]) / "state_5.sqlite"))
+        try:
+            assert ic1.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert ic1.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert ic1.execute("SELECT title FROM threads WHERE id = ?", (pemeta_tid,)).fetchone()[0] == "Committed Before WAL Close"
+        finally:
+            ic1.close()
+    finally:
+        monkeypatch.setattr(jrnl_mod, "sha256_file", real_sha256)
+        if not reclaimed_once["closed"]:
+            wal_conn.close()
+
+    # ---- Case 2: Persistent -wal FileNotFoundError across all retries -> clean deferral + zero leftover + exact-command retry succeeds ----
+    home_pers = tmp_path / "srv_wal_persistent"
+    srv_pers = _seed_existing_target_server(home_pers)
+    codex_pers = srv_pers["target_codex"]
+    app_pers = cm.import_codex(
+        bundle_path=bundle,
+        apply=True,
+        target_codex_home=codex_pers,
+        target_agents_skills_dir=home_pers / ".agents" / "skills",
+        project_root=home_pers / "research" / "projects",
+        provider="sai",
+    )
+    assert app_pers["ok"] is True
+
+    wal_conn2 = sqlite3.connect(str(codex_pers / "state_5.sqlite"))
+    try:
+        assert wal_conn2.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        wal_conn2.execute("PRAGMA wal_autocheckpoint=0")
+        wal_conn2.execute("UPDATE threads SET title = 'Persistent WAL Retry Target' WHERE id = ?", (pemeta_tid,))
+        wal_conn2.commit()
+        assert (codex_pers / "state_5.sqlite-wal").is_file()
+
+        fail_wal = {"enabled": True, "hits": 0}
+
+        def _always_vanish_wal_on_hash(path: Path) -> str:
+            if fail_wal["enabled"] and path.name == "state_5.sqlite-wal":
+                fail_wal["hits"] += 1
+                raise FileNotFoundError(f"Simulated WAL reclaim before hash: {path}")
+            return real_sha256(path)
+
+        monkeypatch.setattr(jrnl_mod, "sha256_file", _always_vanish_wal_on_hash)
+
+        # 2a. Pre-created empty isolated directory: cleaned back to strictly empty -> exact same CLI command retries and succeeds!
+        iso_pre = tmp_path / "iso_pre_empty"
+        iso_pre.mkdir()
+        cmd_pre = ["migrate", "codex", "rollback", str(app_pers["backup_dir"]), "--restore-to", str(iso_pre)]
+        out_p1, err_p1 = StringIO(), StringIO()
+        rc_p1 = sai_main(cmd_pre, environ={"PATH": os.environ.get("PATH", "")}, stdout=out_p1, stderr=err_p1)
+        assert rc_p1 == 1, err_p1.getvalue()
+        assert err_p1.getvalue() == ""
+        res_p1 = json.loads(out_p1.getvalue())
+        assert res_p1["ok"] is False
+        assert res_p1["complete"] is False
+        assert res_p1["status"] == "deferred_source_changed"
+        assert res_p1["live_target_modified"] is False
+        assert res_p1["deferred_reason"] == "source_changed_during_snapshot"
+        assert fail_wal["hits"] >= 3
+        assert iso_pre.is_dir() and list(iso_pre.iterdir()) == []
+
+        fail_wal["enabled"] = False
+        out_p2, err_p2 = StringIO(), StringIO()
+        rc_p2 = sai_main(cmd_pre, environ={"PATH": os.environ.get("PATH", "")}, stdout=out_p2, stderr=err_p2)
+        assert rc_p2 == 0, out_p2.getvalue() + err_p2.getvalue()
+        res_p2 = json.loads(out_p2.getvalue())
+        assert res_p2["ok"] is True
+        assert res_p2["status"] == "restored_to_isolated_copy"
+        assert res_p2["preserved_modified_threads"] == [pemeta_tid]
+
+        # 2b. Non-existent isolated directory (tool-created): deleted completely on defer -> exact same CLI command retries and succeeds!
+        fail_wal["enabled"] = True
+        fail_wal["hits"] = 0
+        iso_new = tmp_path / "iso_tool_created"
+        cmd_new = ["migrate", "codex", "rollback", str(app_pers["backup_dir"]), "--restore-to", str(iso_new)]
+        out_n1, err_n1 = StringIO(), StringIO()
+        rc_n1 = sai_main(cmd_new, environ={"PATH": os.environ.get("PATH", "")}, stdout=out_n1, stderr=err_n1)
+        assert rc_n1 == 1, err_n1.getvalue()
+        assert err_n1.getvalue() == ""
+        res_n1 = json.loads(out_n1.getvalue())
+        assert res_n1["ok"] is False
+        assert res_n1["status"] == "deferred_source_changed"
+        assert res_n1["live_target_modified"] is False
+        assert fail_wal["hits"] >= 3
+        assert not iso_new.exists()
+
+        fail_wal["enabled"] = False
+        out_n2, err_n2 = StringIO(), StringIO()
+        rc_n2 = sai_main(cmd_new, environ={"PATH": os.environ.get("PATH", "")}, stdout=out_n2, stderr=err_n2)
+        assert rc_n2 == 0, out_n2.getvalue() + err_n2.getvalue()
+        res_n2 = json.loads(out_n2.getvalue())
+        assert res_n2["ok"] is True
+        assert res_n2["status"] == "restored_to_isolated_copy"
+        assert res_n2["preserved_modified_threads"] == [pemeta_tid]
+    finally:
+        monkeypatch.setattr(jrnl_mod, "sha256_file", real_sha256)
+        wal_conn2.close()
+
+
 
 
 

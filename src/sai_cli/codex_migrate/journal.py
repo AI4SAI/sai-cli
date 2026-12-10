@@ -1287,17 +1287,17 @@ def _snapshot_sqlite_pure_os_readonly(
     """
     last_err = "source database changed during snapshot"
     for attempt in range(max_attempts):
-        before_files, before_shm = _sqlite_family_meta(src_db)
-        if "" not in before_files:
-            raise _SourceChangedDuringSnapshot(src_db, f"Source SQLite disappeared during snapshot: {src_db}")
-
         attempt_dir = staging_root / f"db-{src_db.name}-{attempt}"
-        if attempt_dir.exists():
-            shutil.rmtree(attempt_dir, ignore_errors=True)
-        ensure_private_dir(attempt_dir)
-
-        copied_hashes: dict[str, str] = {}
         try:
+            before_files, before_shm = _sqlite_family_meta(src_db)
+            if "" not in before_files:
+                raise FileNotFoundError(f"Source SQLite disappeared during snapshot: {src_db}")
+
+            if attempt_dir.exists():
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+            ensure_private_dir(attempt_dir)
+
+            copied_hashes: dict[str, str] = {}
             for suf in ("", "-wal", "-journal"):
                 if suf not in before_files:
                     continue
@@ -1356,18 +1356,23 @@ def _snapshot_sqlite_pure_os_readonly(
 
 def _copy_file_stable_private(src_f: Path, dst_f: Path, *, max_attempts: int = 3) -> int:
     """Pure OS read-only copy preserving owner exec bit as (mode & 0700) | 0600, verifying source stability."""
+    last_err = f"Source file kept changing during snapshot: {src_f}"
     for attempt in range(max_attempts):
-        before = _stat_file_signature(src_f)
-        if before is None:
-            raise _SourceChangedDuringSnapshot(src_f, f"Source file disappeared during snapshot: {src_f}")
-        copied, _ = copy_file_private_readonly(src_f, dst_f)
-        after = _stat_file_signature(src_f)
-        if before == after:
-            return copied
+        try:
+            before = _stat_file_signature(src_f)
+            if before is None:
+                raise FileNotFoundError(f"Source file disappeared during snapshot: {src_f}")
+            copied, _ = copy_file_private_readonly(src_f, dst_f)
+            after = _stat_file_signature(src_f)
+            if before == after:
+                return copied
+            last_err = f"Source file mutated during snapshot: {src_f}"
+        except OSError as exc:
+            last_err = str(exc)
         dst_f.unlink(missing_ok=True)
         if attempt + 1 < max_attempts:
             time.sleep(0.05)
-    raise _SourceChangedDuringSnapshot(src_f, f"Source file kept changing during snapshot: {src_f}")
+    raise _SourceChangedDuringSnapshot(src_f, last_err)
 
 
 def _copy_dir_readonly(
@@ -1544,7 +1549,61 @@ def _rollback_to_isolated_copy(
         all_live_roots.append(live_proj)
     restore_root = _validate_isolated_restore_root(restore_to, all_live_roots)
     existed_before_restore = restore_root.exists()
+    try:
+        return _build_isolated_copy_rollback(
+            bdir=bdir,
+            journal=journal,
+            allowed_roots=allowed_roots,
+            restore_root=restore_root,
+            live_codex=live_codex,
+            live_home=live_home,
+            live_agents=live_agents,
+            live_proj=live_proj,
+        )
+    except _SourceChangedDuringSnapshot as exc:
+        _cleanup_failed_restore_root(restore_root, existed_before=existed_before_restore)
+        return {
+            "ok": False,
+            "complete": False,
+            "status": "deferred_source_changed",
+            "recovery_mode": "isolated_copy",
+            "live_target_modified": False,
+            "partial_db_rollback_committed": False,
+            "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
+            "snapshot_consistency_boundary": _ISOLATED_SNAPSHOT_BOUNDARY_NOTICE,
+            "action": "rollback",
+            "backup_dir": str(bdir),
+            "restore_to": str(restore_root),
+            "restored_codex_home": None,
+            "rolled_back_threads": 0,
+            "restored_files": 0,
+            "removed_files": 0,
+            "removed_dirs": 0,
+            "preserved_modified_threads": [],
+            "preserved_post_migration_threads": [],
+            "preserved_modified_files": [],
+            "preserved_projects": [],
+            "deferred_reason": "source_changed_during_snapshot",
+            "deferred_detail": exc.detail,
+            "active_writers": [{"path": str(exc.path), "pid": 0, "fd": -1}],
+            "deferred_jsonl_rollbacks": [],
+        }
+    except Exception:
+        _cleanup_failed_restore_root(restore_root, existed_before=existed_before_restore)
+        raise
 
+
+def _build_isolated_copy_rollback(
+    *,
+    bdir: Path,
+    journal: dict[str, Any],
+    allowed_roots: list[Path],
+    restore_root: Path,
+    live_codex: Path,
+    live_home: Path,
+    live_agents: Path | None,
+    live_proj: Path | None,
+) -> dict[str, Any]:
     data = _merge_journal_phase_lists(journal)
     iso_codex = restore_root / "codex"
     iso_agents = restore_root / "agents_skills"
@@ -1625,34 +1684,6 @@ def _rollback_to_isolated_copy(
                 copied_bytes += _copy_file_stable_private(src_f, dst_f)
                 if live_proj is not None and src_f.is_relative_to(live_proj):
                     proj_copied = True
-    except _SourceChangedDuringSnapshot as exc:
-        _cleanup_failed_restore_root(restore_root, existed_before=existed_before_restore)
-        return {
-            "ok": False,
-            "complete": False,
-            "status": "deferred_source_changed",
-            "recovery_mode": "isolated_copy",
-            "live_target_modified": False,
-            "partial_db_rollback_committed": False,
-            "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
-            "snapshot_consistency_boundary": _ISOLATED_SNAPSHOT_BOUNDARY_NOTICE,
-            "action": "rollback",
-            "backup_dir": str(bdir),
-            "restore_to": str(restore_root),
-            "restored_codex_home": None,
-            "rolled_back_threads": 0,
-            "restored_files": 0,
-            "removed_files": 0,
-            "removed_dirs": 0,
-            "preserved_modified_threads": [],
-            "preserved_post_migration_threads": [],
-            "preserved_modified_files": [],
-            "preserved_projects": [],
-            "deferred_reason": "source_changed_during_snapshot",
-            "deferred_detail": exc.detail,
-            "active_writers": [{"path": str(exc.path), "pid": 0, "fd": -1}],
-            "deferred_jsonl_rollbacks": [],
-        }
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
 
