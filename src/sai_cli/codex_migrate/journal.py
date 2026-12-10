@@ -9,7 +9,9 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +23,12 @@ from .common import (
     assert_path_within_roots,
     assert_safe_rel_path,
     classify_sqlite_db,
+    copy_file_private_readonly,
+    ensure_private_dir,
     is_link_or_reparse,
     normalize_match_path,
+    private_file_mode,
     sha256_file,
-    snapshot_sqlite,
     table_columns,
     table_names,
     utc_now_iso,
@@ -39,6 +43,22 @@ _OFFLINE_BOUNDARY_NOTICE = (
     "safety guard rather than a shared mutual-exclusion lock. Use --restore-to <isolated_dir> "
     "whenever target CODEX_HOME cannot be guaranteed offline."
 )
+
+_ISOLATED_SNAPSHOT_BOUNDARY_NOTICE = (
+    "Isolated-copy recovery captures a point-in-time read-only OS snapshot with zero writes to live "
+    "CODEX_HOME. Any conversations created or updated on live CODEX_HOME after the snapshot will not "
+    "appear in the isolated copy; before cutting over, stop all Codex processes and either inspect/export "
+    "post-snapshot sessions from live CODEX_HOME or re-run offline in-place rollback while stopped."
+)
+
+
+class _SourceChangedDuringSnapshot(Exception):
+    """Raised when live source files keep changing across read-only snapshot retries."""
+
+    def __init__(self, path: Path, detail: str) -> None:
+        super().__init__(detail)
+        self.path = path
+        self.detail = detail
 
 
 def thread_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
@@ -1229,22 +1249,145 @@ def _validate_isolated_restore_root(restore_to: Path, live_roots: list[Path]) ->
     return resolved
 
 
+def _stat_file_signature(path: Path) -> tuple[int, int, int] | None:
+    if not path.is_file() or is_link_or_reparse(path):
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _sqlite_family_meta(src_db: Path) -> tuple[dict[str, tuple[int, int, int, str]], tuple[int, int, int] | None]:
+    """Read-only OS stat+hash signature for src_db + existing -wal/-journal (and stat of -shm). Never opens SQLite."""
+    files_meta: dict[str, tuple[int, int, int, str]] = {}
+    for suf in ("", "-wal", "-journal"):
+        p = src_db if not suf else src_db.with_name(src_db.name + suf)
+        sig = _stat_file_signature(p)
+        if sig is not None:
+            files_meta[suf] = (*sig, sha256_file(p))
+    shm_sig = _stat_file_signature(src_db.with_name(src_db.name + "-shm"))
+    return files_meta, shm_sig
+
+
+def _snapshot_sqlite_pure_os_readonly(
+    src_db: Path,
+    dst_db: Path,
+    *,
+    staging_root: Path,
+    is_state_db: bool,
+    max_attempts: int = 3,
+) -> int:
+    """Copy a SQLite DB (including any active -wal/-journal) using ONLY OS read-only open('rb') on source.
+
+    NEVER calls sqlite3.connect() on the source directory, so cleanly closed WAL-mode databases will
+    never have -wal/-shm sidecars created in source. Recovers and checkpoints WAL inside private 0700
+    staging, validates integrity_check (+ foreign_key_check), and writes dst_db with strict 0600 mode.
+    """
+    last_err = "source database changed during snapshot"
+    for attempt in range(max_attempts):
+        before_files, before_shm = _sqlite_family_meta(src_db)
+        if "" not in before_files:
+            raise _SourceChangedDuringSnapshot(src_db, f"Source SQLite disappeared during snapshot: {src_db}")
+
+        attempt_dir = staging_root / f"db-{src_db.name}-{attempt}"
+        if attempt_dir.exists():
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+        ensure_private_dir(attempt_dir)
+
+        copied_hashes: dict[str, str] = {}
+        try:
+            for suf in ("", "-wal", "-journal"):
+                if suf not in before_files:
+                    continue
+                sp = src_db if not suf else src_db.with_name(src_db.name + suf)
+                dp = attempt_dir / sp.name
+                _, digest = copy_file_private_readonly(sp, dp, mode=0o600)
+                copied_hashes[suf] = digest
+
+            after_files, after_shm = _sqlite_family_meta(src_db)
+            stable = (
+                before_files == after_files
+                and before_shm == after_shm
+                and all(copied_hashes.get(suf) == before_files[suf][3] for suf in before_files)
+            )
+            if not stable:
+                last_err = f"Source SQLite family mutated during read-only copy: {src_db.name}"
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.05)
+                continue
+
+            # Recover & checkpoint strictly inside our private 0700 staging dir (never touching source!)
+            staged_db = attempt_dir / src_db.name
+            conn = sqlite3.connect(str(staged_db), timeout=30.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+                chk = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                if chk != "ok":
+                    raise sqlite3.DatabaseError(f"integrity_check failed: {chk}")
+                if is_state_db:
+                    fk = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk:
+                        raise sqlite3.DatabaseError(f"foreign_key_check failed ({len(fk)} violations)")
+            finally:
+                conn.close()
+
+            for suf in ("-wal", "-shm", "-journal"):
+                staged_db.with_name(staged_db.name + suf).unlink(missing_ok=True)
+            if os.name != "nt":
+                os.chmod(staged_db, 0o600)
+            ensure_private_dir(dst_db.parent)
+            os.replace(staged_db, dst_db)
+            if os.name != "nt":
+                os.chmod(dst_db, 0o600)
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+            return dst_db.stat().st_size
+        except (OSError, sqlite3.DatabaseError) as exc:
+            last_err = str(exc)
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+            if attempt + 1 < max_attempts:
+                time.sleep(0.05)
+
+    raise _SourceChangedDuringSnapshot(src_db, last_err)
+
+
+def _copy_file_stable_private(src_f: Path, dst_f: Path, *, max_attempts: int = 3) -> int:
+    """Pure OS read-only copy preserving owner exec bit as (mode & 0700) | 0600, verifying source stability."""
+    for attempt in range(max_attempts):
+        before = _stat_file_signature(src_f)
+        if before is None:
+            raise _SourceChangedDuringSnapshot(src_f, f"Source file disappeared during snapshot: {src_f}")
+        copied, _ = copy_file_private_readonly(src_f, dst_f)
+        after = _stat_file_signature(src_f)
+        if before == after:
+            return copied
+        dst_f.unlink(missing_ok=True)
+        if attempt + 1 < max_attempts:
+            time.sleep(0.05)
+    raise _SourceChangedDuringSnapshot(src_f, f"Source file kept changing during snapshot: {src_f}")
+
+
 def _copy_dir_readonly(
     src_root: Path,
     dst_root: Path,
     *,
+    staging_root: Path,
     skip_top_names: set[str] | None = None,
     snapshot_dbs: bool = False,
 ) -> int:
-    """Strictly read-only copy of src_root into dst_root (using SQLite online backup() for DBs)."""
+    """Strictly read-only OS-level copy of src_root into dst_root with explicit 0700/0600(0700) modes."""
     skip_names = skip_top_names or set()
     copied_bytes = 0
-    dst_root.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(dst_root)
     if not src_root.is_dir():
         return 0
     for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
         cur = Path(dirpath)
         rel_dir = cur.relative_to(src_root)
+        ensure_private_dir(dst_root / rel_dir)
         kept_dirs: list[str] = []
         for dname in dirnames:
             if rel_dir == Path(".") and dname in skip_names:
@@ -1264,15 +1407,113 @@ def _copy_dir_readonly(
             if is_link_or_reparse(src_f) or not src_f.is_file():
                 continue
             dst_f = dst_root / rel_dir / fname
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            if snapshot_dbs and (fname.lower().endswith(".sqlite") or classify_sqlite_db(fname)):
-                snapshot_sqlite(src_f, dst_f, readonly_source=True)
-                copied_bytes += dst_f.stat().st_size
+            db_kind = classify_sqlite_db(fname) if snapshot_dbs else None
+            if snapshot_dbs and (db_kind is not None or fname.lower().endswith(".sqlite")):
+                copied_bytes += _snapshot_sqlite_pure_os_readonly(
+                    src_f,
+                    dst_f,
+                    staging_root=staging_root,
+                    is_state_db=(db_kind == "state"),
+                )
             else:
-                payload = src_f.read_bytes()
-                dst_f.write_bytes(payload)
-                copied_bytes += len(payload)
+                copied_bytes += _copy_file_stable_private(src_f, dst_f)
     return copied_bytes
+
+
+def _verify_isolated_copy_internal(
+    *,
+    restore_root: Path,
+    iso_codex: Path,
+    live_codex: Path,
+) -> dict[str, Any]:
+    """Self-verify isolated copy strictly inside restore_root without ever reading live_codex."""
+    issues: list[str] = []
+    verified_dbs = 0
+    verified_rollouts = 0
+    verified_attachments = 0
+
+    def _map_managed_codex_path(raw: str) -> Path | None:
+        p = Path(raw).expanduser()
+        for prefix in (live_codex, iso_codex):
+            try:
+                rel = p.relative_to(prefix)
+                return iso_codex / rel
+            except ValueError:
+                continue
+        return None
+
+    for db_p in sorted(iso_codex.iterdir()):
+        if not db_p.is_file():
+            continue
+        kind = classify_sqlite_db(db_p.name)
+        if not kind:
+            continue
+        conn = sqlite3.connect(db_p.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            chk = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                issues.append(f"{db_p.name}: integrity_check returned {chk}")
+            if kind == "state":
+                fk = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk:
+                    issues.append(f"{db_p.name}: {len(fk)} foreign key violations")
+                stables = set(table_names(conn))
+                if "threads" in stables:
+                    for row in conn.execute("SELECT id, rollout_path FROM threads"):
+                        rp_raw = str(row["rollout_path"] or "")
+                        mapped = _map_managed_codex_path(rp_raw)
+                        if mapped is None or (not mapped.is_file() and not Path(str(mapped) + ".zst").is_file()):
+                            issues.append(f"Isolated copy missing rollout for thread {row['id']}: {rp_raw}")
+                        else:
+                            verified_rollouts += 1
+                if "thread_attachments" in stables and "payload" in set(table_columns(conn, "thread_attachments")):
+                    for (payload_raw,) in conn.execute("SELECT payload FROM thread_attachments"):
+                        if not isinstance(payload_raw, str):
+                            continue
+                        try:
+                            obj = json.loads(payload_raw)
+                        except Exception:
+                            continue
+                        if isinstance(obj, dict) and isinstance(obj.get("path"), str):
+                            mapped_att = _map_managed_codex_path(obj["path"])
+                            if mapped_att is not None:
+                                if not mapped_att.is_file():
+                                    issues.append(f"Isolated copy missing attachment: {obj['path']}")
+                                else:
+                                    verified_attachments += 1
+            verified_dbs += 1
+        finally:
+            conn.close()
+
+    if os.name != "nt":
+        for p in [restore_root, *restore_root.rglob("*")]:
+            if is_link_or_reparse(p):
+                continue
+            mode = stat.S_IMODE(p.stat().st_mode)
+            if mode & 0o077:
+                issues.append(f"Non-private permissions {oct(mode)} on {p}")
+
+    return {
+        "ok": len(issues) == 0,
+        "verified_dbs": verified_dbs,
+        "verified_rollouts": verified_rollouts,
+        "verified_attachments": verified_attachments,
+        "issues": issues,
+    }
+
+
+def _cleanup_failed_restore_root(restore_root: Path, *, existed_before: bool) -> None:
+    if not restore_root.exists():
+        return
+    if not existed_before:
+        shutil.rmtree(restore_root, ignore_errors=True)
+        return
+    for child in list(restore_root.iterdir()):
+        if child.is_dir() and not is_link_or_reparse(child):
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
 
 
 def _rollback_to_isolated_copy(
@@ -1284,6 +1525,7 @@ def _rollback_to_isolated_copy(
 ) -> dict[str, Any]:
     """Build a verified rolled-back copy inside restore_to with strictly ZERO mutations to live CODEX_HOME."""
     live_codex = Path(journal["target_codex_home"]).expanduser().resolve()
+    live_home = live_codex.parent
     live_agents = (
         Path(journal["target_agents_skills_dir"]).expanduser().resolve()
         if isinstance(journal.get("target_agents_skills_dir"), str) and journal.get("target_agents_skills_dir")
@@ -1301,11 +1543,13 @@ def _rollback_to_isolated_copy(
     if live_proj is not None:
         all_live_roots.append(live_proj)
     restore_root = _validate_isolated_restore_root(restore_to, all_live_roots)
+    existed_before_restore = restore_root.exists()
 
     data = _merge_journal_phase_lists(journal)
     iso_codex = restore_root / "codex"
     iso_agents = restore_root / "agents_skills"
     iso_proj = restore_root / "projects"
+    staging_root = restore_root / ".staging-snapshot"
 
     root_pairs: list[tuple[Path, Path]] = [(live_codex, iso_codex)]
     if live_agents is not None and live_agents != live_codex:
@@ -1336,49 +1580,81 @@ def _rollback_to_isolated_copy(
             return None
         raise MigrationError(f"Cannot map path outside authorized live roots: {raw_path}", code="unsafe_path")
 
-    # 1. Strictly read-only snapshot of live CODEX_HOME (SQLite online backup() + file copy; zero live writes!)
-    restore_root.mkdir(parents=True, exist_ok=True)
-    copied_bytes = _copy_dir_readonly(
-        live_codex,
-        iso_codex,
-        skip_top_names={"migration-backups", ".sai-migrate.lock"},
-        snapshot_dbs=True,
-    )
-
-    # Copy live agents_skills if referenced
-    agents_copied = False
-    if live_agents is not None and live_agents.is_dir():
-        needs_agents = any(
-            Path(f["path"]).expanduser().resolve().is_relative_to(live_agents)
-            for f in data["files"]
-            if f.get("path")
+    # 1. Strictly read-only OS-level snapshot of live CODEX_HOME (zero sqlite3.connect on source, strict 0700/0600!)
+    ensure_private_dir(restore_root)
+    ensure_private_dir(staging_root)
+    try:
+        copied_bytes = _copy_dir_readonly(
+            live_codex,
+            iso_codex,
+            staging_root=staging_root,
+            skip_top_names={"migration-backups", ".sai-migrate.lock"},
+            snapshot_dbs=True,
         )
-        if needs_agents:
-            copied_bytes += _copy_dir_readonly(live_agents, iso_agents, snapshot_dbs=False)
-            agents_copied = True
 
-    # For project_root and any extra roots, copy ONLY journal-tracked files (never TB-scale user datasets!)
-    proj_copied = False
-    non_codex_files: list[Path] = []
-    for fentry in data["files"]:
-        if fentry.get("path"):
-            non_codex_files.append(Path(fentry["path"]).expanduser().resolve())
-    if data["catalog"] and data["catalog"].get("path"):
-        non_codex_files.append(Path(data["catalog"]["path"]).expanduser().resolve())
-    for src_f in non_codex_files:
-        if src_f.is_relative_to(live_codex) or (live_agents is not None and src_f.is_relative_to(live_agents)):
-            continue
-        if not src_f.is_file() or is_link_or_reparse(src_f):
-            continue
-        mapped_str = _map_to_iso(str(src_f))
-        if mapped_str:
-            dst_f = Path(mapped_str)
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            payload = src_f.read_bytes()
-            dst_f.write_bytes(payload)
-            copied_bytes += len(payload)
-            if live_proj is not None and src_f.is_relative_to(live_proj):
-                proj_copied = True
+        # Copy live agents_skills if referenced
+        agents_copied = False
+        if live_agents is not None and live_agents.is_dir():
+            needs_agents = any(
+                Path(f["path"]).expanduser().resolve().is_relative_to(live_agents)
+                for f in data["files"]
+                if f.get("path")
+            )
+            if needs_agents:
+                copied_bytes += _copy_dir_readonly(
+                    live_agents, iso_agents, staging_root=staging_root, snapshot_dbs=False
+                )
+                agents_copied = True
+
+        # For project_root and any extra roots, copy ONLY journal-tracked files (never TB-scale user datasets!)
+        proj_copied = False
+        non_codex_files: list[Path] = []
+        for fentry in data["files"]:
+            if fentry.get("path"):
+                non_codex_files.append(Path(fentry["path"]).expanduser().resolve())
+        if data["catalog"] and data["catalog"].get("path"):
+            non_codex_files.append(Path(data["catalog"]["path"]).expanduser().resolve())
+        for src_f in non_codex_files:
+            if src_f.is_relative_to(live_codex) or (live_agents is not None and src_f.is_relative_to(live_agents)):
+                continue
+            if not src_f.is_file() or is_link_or_reparse(src_f):
+                continue
+            mapped_str = _map_to_iso(str(src_f))
+            if mapped_str:
+                dst_f = Path(mapped_str)
+                copied_bytes += _copy_file_stable_private(src_f, dst_f)
+                if live_proj is not None and src_f.is_relative_to(live_proj):
+                    proj_copied = True
+    except _SourceChangedDuringSnapshot as exc:
+        _cleanup_failed_restore_root(restore_root, existed_before=existed_before_restore)
+        return {
+            "ok": False,
+            "complete": False,
+            "status": "deferred_source_changed",
+            "recovery_mode": "isolated_copy",
+            "live_target_modified": False,
+            "partial_db_rollback_committed": False,
+            "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
+            "snapshot_consistency_boundary": _ISOLATED_SNAPSHOT_BOUNDARY_NOTICE,
+            "action": "rollback",
+            "backup_dir": str(bdir),
+            "restore_to": str(restore_root),
+            "restored_codex_home": None,
+            "rolled_back_threads": 0,
+            "restored_files": 0,
+            "removed_files": 0,
+            "removed_dirs": 0,
+            "preserved_modified_threads": [],
+            "preserved_post_migration_threads": [],
+            "preserved_modified_files": [],
+            "preserved_projects": [],
+            "deferred_reason": "source_changed_during_snapshot",
+            "deferred_detail": exc.detail,
+            "active_writers": [{"path": str(exc.path), "pid": 0, "fd": -1}],
+            "deferred_jsonl_rollbacks": [],
+        }
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
 
     # 2. Build remapped in-memory journal view targeting ONLY paths inside restore_root
     iso_data = copy.deepcopy(data)
@@ -1413,6 +1689,7 @@ def _rollback_to_isolated_copy(
     state_meta = iso_data["sqlite"].get("state", {})
     hist_meta = iso_data["sqlite"].get("thread_history", {})
     db_conns: dict[str, tuple[sqlite3.Connection, Path, dict[str, Any]]] = {}
+    preserved_managed_dirs: list[Path] = []
     try:
         for kind in ("state", "thread_history", "memories", "goals"):
             meta = iso_data["sqlite"].get(kind)
@@ -1448,6 +1725,27 @@ def _rollback_to_isolated_copy(
                 preserved_tids=preserved_tids,
                 threads_to_remove=threads_to_remove,
             )
+            stables_post = set(table_names(state_conn))
+            managed_proj_pairs = [(lr, ir) for lr, ir in root_pairs if ir not in {iso_codex, iso_agents}]
+
+            def _record_preserved_managed_dir(raw_dir: str | None) -> None:
+                if not raw_dir:
+                    return
+                rp_p = Path(raw_dir).expanduser()
+                for lr, ir in managed_proj_pairs:
+                    try:
+                        rel = rp_p.relative_to(lr)
+                    except ValueError:
+                        continue
+                    preserved_managed_dirs.append(ir / rel)
+                    break
+
+            if "project_roots" in stables_post:
+                for (rpath,) in state_conn.execute("SELECT path FROM project_roots"):
+                    _record_preserved_managed_dir(rpath)
+            if "threads" in stables_post:
+                for (cwd_raw,) in state_conn.execute("SELECT cwd FROM threads"):
+                    _record_preserved_managed_dir(cwd_raw)
         for kind in ("thread_history", "memories", "goals"):
             if kind in db_conns:
                 _stage_rollback_aux_sqlite_locked(
@@ -1481,6 +1779,13 @@ def _rollback_to_isolated_copy(
     for db_path in empty_dbs_to_unlink:
         if _unlink_empty_sqlite(db_path, iso_allowed):
             removed_files += 1
+    for _, db_path, _ in db_conns.values():
+        if db_path.is_file():
+            for suf in ("-wal", "-shm", "-journal"):
+                db_path.with_name(db_path.name + suf).unlink(missing_ok=True)
+            if os.name != "nt":
+                os.chmod(db_path, 0o600)
+
     restored_files = 0
     preserved_files: list[str] = []
 
@@ -1505,6 +1810,8 @@ def _rollback_to_isolated_copy(
             removed_files += 1
         elif outcome == "restored":
             restored_files += 1
+            if os.name != "nt" and jp.is_file():
+                os.chmod(jp, 0o600)
 
     for fentry in iso_data["files"]:
         fp = assert_path_within_roots(Path(fentry["path"]), iso_allowed)
@@ -1526,7 +1833,7 @@ def _rollback_to_isolated_copy(
             continue
         if fentry.get("existed_before") and fentry.get("backup_rel_path"):
             bk = _validated_backup_file(bdir, fentry["backup_rel_path"])
-            write_bytes_atomic(fp, bk.read_bytes())
+            write_bytes_atomic(fp, bk.read_bytes(), mode=private_file_mode(bk))
             restored_files += 1
         else:
             fp.unlink()
@@ -1550,8 +1857,16 @@ def _rollback_to_isolated_copy(
                     elif len(remaining) != len(cat_obj["projects"]):
                         cat_obj["projects"] = remaining
                         cat_obj["updated_at"] = utc_now_iso()
-                        write_json_atomic(cat_path, cat_obj)
+                        write_json_atomic(cat_path, cat_obj, mode=0o600)
                         restored_files += 1
+
+    keep_dir_set: set[Path] = set()
+    for pdir in preserved_managed_dirs:
+        pdir_res = assert_path_within_roots(pdir, iso_allowed)
+        cur_k = pdir_res
+        while cur_k != restore_root and cur_k.is_relative_to(restore_root):
+            keep_dir_set.add(cur_k)
+            cur_k = cur_k.parent
 
     removed_dirs = 0
     for d in sorted((Path(x) for x in iso_data["dirs"]), key=lambda p: len(p.parts), reverse=True):
@@ -1559,12 +1874,47 @@ def _rollback_to_isolated_copy(
             dp = assert_path_within_roots(d, iso_allowed)
         except MigrationError:
             continue
+        if dp in keep_dir_set:
+            continue
         if dp.is_dir() and not is_link_or_reparse(dp):
             try:
                 dp.rmdir()
                 removed_dirs += 1
             except OSError:
                 pass
+
+    for pdir in preserved_managed_dirs:
+        pdir_res = assert_path_within_roots(pdir, iso_allowed)
+        ensure_private_dir(pdir_res)
+        if pdir_res == iso_proj or pdir_res.is_relative_to(iso_proj):
+            proj_copied = True
+
+    iso_ver = _verify_isolated_copy_internal(
+        restore_root=restore_root,
+        iso_codex=iso_codex,
+        live_codex=live_codex,
+    )
+    if not iso_ver["ok"]:
+        raise MigrationError(
+            f"Isolated copy self-verification failed: {'; '.join(iso_ver['issues'])}",
+            code="isolated_verify_failed",
+        )
+
+    cold_cutover_mapping = {
+        "source_home": str(live_home),
+        "source_codex_home": str(live_codex),
+        "restored_codex_home": str(iso_codex),
+        "source_agents_skills_dir": str(live_agents) if live_agents is not None else None,
+        "restored_agents_skills_dir": str(iso_agents) if agents_copied else None,
+        "source_project_root": str(live_proj) if live_proj is not None else None,
+        "restored_project_root": str(iso_proj) if proj_copied and iso_proj.is_dir() else None,
+        "catalog_existed_before": bool(cat_meta.get("existed_before", False)) if cat_meta else False,
+        "extra_mappings": [
+            {"source": str(lr), "restored": str(ir)}
+            for lr, ir in root_pairs
+            if ir not in {iso_codex, iso_agents, iso_proj} and ir.is_dir()
+        ],
+    }
 
     result: dict[str, Any] = {
         "ok": True,
@@ -1574,12 +1924,15 @@ def _rollback_to_isolated_copy(
         "live_target_modified": False,
         "partial_db_rollback_committed": False,
         "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
+        "snapshot_consistency_boundary": _ISOLATED_SNAPSHOT_BOUNDARY_NOTICE,
         "action": "rollback",
         "backup_dir": str(bdir),
         "restore_to": str(restore_root),
         "restored_codex_home": str(iso_codex),
         "restored_agents_skills_dir": str(iso_agents) if agents_copied else None,
-        "restored_project_root": str(iso_proj) if proj_copied else None,
+        "restored_project_root": str(iso_proj) if proj_copied and iso_proj.is_dir() else None,
+        "cold_cutover_mapping": cold_cutover_mapping,
+        "isolated_verification": iso_ver,
         "rolled_back_threads": removed_threads,
         "restored_files": restored_files,
         "removed_files": removed_files,
@@ -1592,7 +1945,8 @@ def _rollback_to_isolated_copy(
             "copied_bytes": copied_bytes,
             "cutover_required": True,
             "cutover_hint": (
-                f"Stop all Codex processes, inspect {iso_codex}, then swap it into {live_codex} "
+                f"Stop all Codex processes, verify {iso_codex} (check for any post-snapshot sessions created on "
+                f"{live_codex} after this copy was taken), then swap {iso_codex} into {live_codex} "
                 "(live CODEX_HOME was not modified)."
             ),
         },
@@ -1600,7 +1954,7 @@ def _rollback_to_isolated_copy(
         "active_writers": [],
         "deferred_jsonl_rollbacks": [],
     }
-    write_json_atomic(restore_root / "restore-report.json", result)
+    write_json_atomic(restore_root / "restore-report.json", result, mode=0o600)
     return result
 
 

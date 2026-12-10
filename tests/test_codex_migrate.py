@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import uuid
@@ -2605,6 +2607,382 @@ def test_late_post_scan_rollout_writer_never_unlinks_rollout_and_isolated_restor
     assert set(rb_final["preserved_modified_threads"]) == {spatial_tid, pemeta_tid}
     assert rb_final["rolled_back_threads"] == 10
     assert "Live msg during isolated restore" in rollout_b.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask/mode and WAL sidecar permissions test")
+def test_isolated_restore_to_wal_zero_source_write_umask0002_permissions_and_detached_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GPT v3 --restore-to closure under umask 0002:
+    1) Cleanly closed WAL source dir (and active WAL source dir with WAL-only committed rows):
+       pure OS read-only copy creates ZERO -wal/-shm in source; source file list/bytes/modes/mtimes stay 100% unchanged;
+       active WAL committed rows are fully recovered and checkpointed inside isolated copy.
+    2) Under umask 0002, restore root + all subdirs are 0700; 0600 private note -> 0600, 0700 skill script -> 0700,
+       DBs/indexes/catalog/restore-report -> 0600 (zero group/other bits anywhere).
+    3) Public CLI `verify --codex-home <iso>/codex` maps managed CODEX_HOME rollout/attachment paths strictly inside
+       <iso>/codex (never falling back to original dir), passes 100% after deleting original tree, and preserves real
+       external project ownership verbatim.
+    4) Continuously changing source defers cleanly as deferred_source_changed (live_target_modified=False, zero partial copy).
+    """
+    from sai_cli.codex_migrate import journal as jrnl_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    def _snapshot_dir_strict(root: Path) -> dict[str, tuple[int, int, int, int, str]]:
+        snap: dict[str, tuple[int, int, int, int, str]] = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                st = p.stat()
+                snap[str(p.relative_to(root))] = (
+                    st.st_ino,
+                    st.st_size,
+                    stat.S_IMODE(st.st_mode),
+                    st.st_mtime_ns,
+                    cm.sha256_file(p),
+                )
+        return snap
+
+    def _assert_all_private_no_sidecars(root: Path) -> None:
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        for p in sorted(root.rglob("*")):
+            assert not p.name.endswith(("-wal", "-shm", "-journal")), f"Unexpected SQLite sidecar in isolated copy: {p}"
+            assert ".staging-snapshot" not in p.parts, f"Leftover staging dir in isolated copy: {p}"
+            mode = stat.S_IMODE(p.stat().st_mode)
+            assert (mode & 0o077) == 0, f"Group/other bits leaked ({oct(mode)}) on {p}"
+            if p.is_dir():
+                assert mode == 0o700, f"Directory not 0700 ({oct(mode)}): {p}"
+
+    old_umask = os.umask(0o002)
+    try:
+        # ---- Part 1: Cleanly closed WAL source + umask 0002 private perms + detached CLI verify ----
+        home_clean = tmp_path / "srv_clean_wal"
+        srv_clean = _seed_existing_target_server(home_clean)
+        codex_clean = srv_clean["target_codex"]
+        agents_clean = home_clean / ".agents" / "skills"
+        proj_clean = home_clean / "research" / "projects"
+
+        # Real external project directories outside home_clean
+        ext_pre_proj_dir = tmp_path / "external_pre_existing_project"
+        ext_pre_proj_dir.mkdir(parents=True)
+        ext_pemeta_dir = tmp_path / "external_mapped_pemeta"
+        ext_pemeta_dir.mkdir(parents=True)
+
+        # Seed a native pre-existing external project + managed attachment + 0600 note + 0700 skill scripts
+        att_file = codex_clean / "attachments" / "keep-note.txt"
+        att_file.parent.mkdir(parents=True, exist_ok=True)
+        att_file.write_text("managed attachment payload\n", encoding="utf-8")
+        os.chmod(att_file, 0o600)
+
+        priv_note = codex_clean / "memories" / "private_notes.md"
+        priv_note.parent.mkdir(parents=True, exist_ok=True)
+        priv_note.write_text("top-secret lab note\n", encoding="utf-8")
+        os.chmod(priv_note, 0o600)
+
+        skill_sh = codex_clean / "skills" / "local_exec" / "run.sh"
+        skill_sh.parent.mkdir(parents=True, exist_ok=True)
+        skill_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        os.chmod(skill_sh, 0o700)
+
+        agents_sh = agents_clean / "local_agent_exec" / "check.sh"
+        agents_sh.parent.mkdir(parents=True, exist_ok=True)
+        agents_sh.write_text("#!/bin/sh\necho agent-ok\n", encoding="utf-8")
+        os.chmod(agents_sh, 0o700)
+
+        sconn = sqlite3.connect(str(codex_clean / "state_5.sqlite"))
+        try:
+            sconn.execute("CREATE TABLE IF NOT EXISTS thread_attachments (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload TEXT NOT NULL)")
+            sconn.execute(
+                "INSERT INTO projects (id, name, position, created_at_ms, updated_at_ms) VALUES ('proj-pre-ext', 'PreExistingExt', 0, 100, 100)"
+            )
+            sconn.execute(
+                "INSERT INTO project_roots (project_id, position, path) VALUES ('proj-pre-ext', 0, ?)",
+                (str(ext_pre_proj_dir),),
+            )
+            sconn.execute(
+                "UPDATE threads SET cwd = ?, project_id = 'proj-pre-ext' WHERE id = ?",
+                (str(ext_pre_proj_dir), srv_clean["server_tid"]),
+            )
+            sconn.execute(
+                "INSERT INTO thread_attachments (id, thread_id, payload) VALUES ('att-1', ?, ?)",
+                (srv_clean["server_tid"], json.dumps({"path": str(att_file)})),
+            )
+            sconn.commit()
+        finally:
+            sconn.close()
+
+        app_clean = cm.import_codex(
+            bundle_path=bundle,
+            apply=True,
+            target_codex_home=codex_clean,
+            target_agents_skills_dir=agents_clean,
+            project_root=proj_clean,
+            map_specs=[rf"D:\OneDrive\PE.Meta-analysis={ext_pemeta_dir}"],
+            provider="sai",
+        )
+        assert app_clean["ok"] is True
+
+        # Modify PEmeta (external mapped) and SpatialRNA (under proj_clean), then cleanly close DBs in WAL mode
+        pemeta_tid = fx["proj_thread_ids"]["PEmeta"]
+        spatial_tid = fx["proj_thread_ids"]["SpatialRNA"]
+        for db_name in ("state_5.sqlite", "thread_history_1.sqlite"):
+            c = sqlite3.connect(str(codex_clean / db_name))
+            try:
+                assert c.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+                if db_name == "state_5.sqlite":
+                    c.execute("UPDATE threads SET title = 'Kept PEmeta Ext' WHERE id = ?", (pemeta_tid,))
+                    c.execute("UPDATE threads SET title = 'Kept SpatialRNA Managed' WHERE id = ?", (spatial_tid,))
+                c.commit()
+            finally:
+                c.close()
+
+        # Verify source DBs are cleanly closed WAL mode (header bytes 18-19 == 0x02, 0x02) with ZERO -wal/-shm sidecars!
+        for db_name in ("state_5.sqlite", "thread_history_1.sqlite"):
+            hdr = (codex_clean / db_name).read_bytes()[:20]
+            assert hdr[18:20] == b"\x02\x02"
+            assert not (codex_clean / f"{db_name}-wal").exists()
+            assert not (codex_clean / f"{db_name}-shm").exists()
+
+        clean_src_before = _snapshot_dir_strict(codex_clean)
+
+        # Pre-create empty restore_to dir under umask 0002 (starts as 0775) to prove it is hardened to 0700!
+        iso_clean = tmp_path / "iso_clean_wal"
+        iso_clean.mkdir()
+        assert (stat.S_IMODE(iso_clean.stat().st_mode) & 0o077) != 0
+
+        out_rb, err_rb = StringIO(), StringIO()
+        rc_rb = sai_main(
+            ["migrate", "codex", "rollback", str(app_clean["backup_dir"]), "--restore-to", str(iso_clean)],
+            environ={"PATH": os.environ.get("PATH", "")},
+            stdout=out_rb,
+            stderr=err_rb,
+        )
+        assert rc_rb == 0, err_rb.getvalue()
+        rb_clean = json.loads(out_rb.getvalue())
+        assert rb_clean["ok"] is True
+        assert rb_clean["complete"] is True
+        assert rb_clean["status"] == "restored_to_isolated_copy"
+        assert rb_clean["live_target_modified"] is False
+        assert rb_clean["isolated_verification"]["ok"] is True
+        assert rb_clean["rolled_back_threads"] == 10  # 12 migrated - 2 renamed (PEmeta + SpatialRNA)
+        assert set(rb_clean["preserved_modified_threads"]) == {pemeta_tid, spatial_tid}
+        assert "point-in-time" in rb_clean["snapshot_consistency_boundary"].lower()
+
+        # 1a. Cleanly closed WAL source dir MUST have ZERO mutations and ZERO newly created -wal/-shm files!
+        assert not (codex_clean / "state_5.sqlite-wal").exists()
+        assert not (codex_clean / "state_5.sqlite-shm").exists()
+        assert not (codex_clean / "thread_history_1.sqlite-wal").exists()
+        assert not (codex_clean / "thread_history_1.sqlite-shm").exists()
+        assert _snapshot_dir_strict(codex_clean) == clean_src_before
+
+        # 1b. Strict private permissions under umask 0002!
+        _assert_all_private_no_sidecars(iso_clean)
+        iso_codex_clean = Path(rb_clean["restored_codex_home"])
+        assert stat.S_IMODE((iso_codex_clean / "memories" / "private_notes.md").stat().st_mode) == 0o600
+        assert stat.S_IMODE((iso_codex_clean / "attachments" / "keep-note.txt").stat().st_mode) == 0o600
+        assert stat.S_IMODE((iso_codex_clean / "skills" / "local_exec" / "run.sh").stat().st_mode) == 0o700
+        assert stat.S_IMODE((iso_clean / "agents_skills" / "local_agent_exec" / "check.sh").stat().st_mode) == 0o700
+        assert stat.S_IMODE((iso_codex_clean / "state_5.sqlite").stat().st_mode) == 0o600
+        assert stat.S_IMODE((iso_clean / "restore-report.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE((iso_clean / "projects" / "catalog.json").stat().st_mode) == 0o600
+
+        # 1c. Prove public CLI verify NEVER falls back to original dir when a rollout or attachment is missing inside iso!
+        iso_spatial_rollout = next((iso_codex_clean / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+        hidden_rollout = tmp_path / "hidden_rollout.jsonl"
+        iso_spatial_rollout.rename(hidden_rollout)
+        try:
+            out_vm, err_vm = StringIO(), StringIO()
+            rc_vm = sai_main(
+                ["migrate", "codex", "verify", "--codex-home", str(iso_codex_clean)],
+                environ={"PATH": os.environ.get("PATH", "")},
+                stdout=out_vm,
+                stderr=err_vm,
+            )
+            assert rc_vm != 0
+            ver_miss = json.loads(out_vm.getvalue())
+            assert ver_miss["ok"] is False
+            assert ver_miss["counts"]["missing_rollouts"] >= 1
+        finally:
+            hidden_rollout.rename(iso_spatial_rollout)
+
+        iso_att = iso_codex_clean / "attachments" / "keep-note.txt"
+        hidden_att = tmp_path / "hidden_att.txt"
+        iso_att.rename(hidden_att)
+        try:
+            out_va, err_va = StringIO(), StringIO()
+            rc_va = sai_main(
+                ["migrate", "codex", "verify", "--codex-home", str(iso_codex_clean)],
+                environ={"PATH": os.environ.get("PATH", "")},
+                stdout=out_va,
+                stderr=err_va,
+            )
+            assert rc_va != 0
+            ver_miss_att = json.loads(out_va.getvalue())
+            assert ver_miss_att["ok"] is False
+            assert ver_miss_att["counts"]["missing_attachments"] == 1
+        finally:
+            hidden_att.rename(iso_att)
+
+        # 1d. Completely delete original synthetic tree -> public CLI verify on isolated copy MUST pass 100%!
+        shutil.rmtree(home_clean)
+        assert not home_clean.exists()
+
+        out_v, err_v = StringIO(), StringIO()
+        rc_v = sai_main(
+            ["migrate", "codex", "verify", "--codex-home", str(iso_codex_clean)],
+            environ={"PATH": os.environ.get("PATH", "")},
+            stdout=out_v,
+            stderr=err_v,
+        )
+        assert rc_v == 0, out_v.getvalue() + err_v.getvalue()
+        ver_detached = json.loads(out_v.getvalue())
+        assert ver_detached["ok"] is True
+        assert ver_detached["cold_cutover_copy"] is True
+        assert ver_detached["counts"]["total_threads"] == 3  # server_tid + PEmeta + SpatialRNA
+        assert ver_detached["counts"]["missing_rollouts"] == 0
+        assert ver_detached["counts"]["missing_attachments"] == 0
+        assert ver_detached["counts"]["missing_cwd_dirs"] == 0
+        assert ver_detached["counts"]["missing_project_root_dirs"] == 0
+        assert ver_detached["catalog"]["ok"] is True
+
+        # Real external project paths MUST be preserved verbatim in isolated state_5.sqlite!
+        ic_clean = sqlite3.connect(str(iso_codex_clean / "state_5.sqlite"))
+        try:
+            assert ic_clean.execute("SELECT cwd FROM threads WHERE id = ?", (srv_clean["server_tid"],)).fetchone()[0] == str(ext_pre_proj_dir)
+            assert ic_clean.execute("SELECT cwd FROM threads WHERE id = ?", (pemeta_tid,)).fetchone()[0] == str(ext_pemeta_dir)
+            roots_map = {r[0]: r[1] for r in ic_clean.execute("SELECT project_id, path FROM project_roots")}
+            assert roots_map["proj-pre-ext"] == str(ext_pre_proj_dir)
+            assert roots_map[fx["project_ids"]["PEmeta"]] == str(ext_pemeta_dir)
+        finally:
+            ic_clean.close()
+
+        # ---- Part 2: Active WAL source DB with committed data ONLY in -wal ----
+        home_wal = tmp_path / "srv_active_wal"
+        srv_wal = _seed_existing_target_server(home_wal)
+        codex_wal = srv_wal["target_codex"]
+        app_wal = cm.import_codex(
+            bundle_path=bundle,
+            apply=True,
+            target_codex_home=codex_wal,
+            target_agents_skills_dir=home_wal / ".agents" / "skills",
+            project_root=home_wal / "research" / "projects",
+            provider="sai",
+        )
+        assert app_wal["ok"] is True
+
+        wal_post_tid = _mk_uuid(777)
+        wal_post_rollout = codex_wal / "sessions" / "2026" / "12" / "11" / f"rollout-2026-12-11T08-00-00-{wal_post_tid}.jsonl"
+        _write_jsonl_records(
+            wal_post_rollout,
+            [
+                {"timestamp": "2026-12-11T08:00:00Z", "ordinal": 0, "type": "session_meta", "payload": {"id": wal_post_tid, "session_id": wal_post_tid, "cwd": str(home_wal), "model_provider": "sai"}},
+                {"timestamp": "2026-12-11T08:00:01Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Committed in active WAL only"}]}},
+            ],
+        )
+
+        # Keep an active WAL writer open with wal_autocheckpoint=0 so committed rows live ONLY in state_5.sqlite-wal!
+        wal_conn = sqlite3.connect(str(codex_wal / "state_5.sqlite"))
+        try:
+            assert wal_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+            wal_conn.execute("UPDATE threads SET title = 'WAL-only Renamed PEmeta' WHERE id = ?", (pemeta_tid,))
+            wal_conn.execute(
+                "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, archived, project_id) "
+                "VALUES (?, ?, 1200, 1201, 'cli', 'sai', ?, 'WAL-only Post Thread', '{}', 'on-request', 0, NULL)",
+                (wal_post_tid, str(wal_post_rollout), str(home_wal)),
+            )
+            wal_conn.commit()
+            assert (codex_wal / "state_5.sqlite-wal").is_file()
+            assert (codex_wal / "state_5.sqlite-wal").stat().st_size > 0
+
+            # Confirm main DB alone (if WAL were ignored) does NOT yet contain the WAL-only rows!
+            imm_conn = sqlite3.connect((codex_wal / "state_5.sqlite").resolve().as_uri() + "?immutable=1", uri=True)
+            try:
+                assert imm_conn.execute("SELECT count(*) FROM threads WHERE id = ?", (wal_post_tid,)).fetchone()[0] == 0
+            finally:
+                imm_conn.close()
+
+            wal_src_before = _snapshot_dir_strict(codex_wal)
+            iso_wal = tmp_path / "iso_active_wal"
+            out_w, err_w = StringIO(), StringIO()
+            rc_w = sai_main(
+                ["migrate", "codex", "rollback", str(app_wal["backup_dir"]), "--restore-to", str(iso_wal)],
+                environ={"PATH": os.environ.get("PATH", "")},
+                stdout=out_w,
+                stderr=err_w,
+            )
+            assert rc_w == 0, err_w.getvalue()
+            rb_wal = json.loads(out_w.getvalue())
+            assert rb_wal["ok"] is True
+            assert rb_wal["live_target_modified"] is False
+            assert rb_wal["preserved_modified_threads"] == [pemeta_tid]
+            assert set(rb_wal["preserved_post_migration_threads"]) == {srv_wal["server_tid"], wal_post_tid}
+
+            # Active WAL source directory MUST remain strictly untouched (zero writes)!
+            assert _snapshot_dir_strict(codex_wal) == wal_src_before
+        finally:
+            wal_conn.close()
+
+        # Verify isolated copy recovered BOTH WAL-only committed changes and has strict 0700/0600 modes!
+        _assert_all_private_no_sidecars(iso_wal)
+        iso_codex_wal = Path(rb_wal["restored_codex_home"])
+        ic_wal = sqlite3.connect(str(iso_codex_wal / "state_5.sqlite"))
+        try:
+            assert ic_wal.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert ic_wal.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert {r[0] for r in ic_wal.execute("SELECT id FROM threads")} == {srv_wal["server_tid"], pemeta_tid, wal_post_tid}
+            assert ic_wal.execute("SELECT title FROM threads WHERE id = ?", (pemeta_tid,)).fetchone()[0] == "WAL-only Renamed PEmeta"
+            assert ic_wal.execute("SELECT title FROM threads WHERE id = ?", (wal_post_tid,)).fetchone()[0] == "WAL-only Post Thread"
+        finally:
+            ic_wal.close()
+
+        # Remove original home_wal and verify detached isolated copy via public CLI!
+        shutil.rmtree(home_wal)
+        out_wv, err_wv = StringIO(), StringIO()
+        rc_wv = sai_main(
+            ["migrate", "codex", "verify", "--codex-home", str(iso_codex_wal)],
+            environ={"PATH": os.environ.get("PATH", "")},
+            stdout=out_wv,
+            stderr=err_wv,
+        )
+        assert rc_wv == 0, out_wv.getvalue() + err_wv.getvalue()
+        assert json.loads(out_wv.getvalue())["ok"] is True
+
+        # ---- Part 3: Continuously changing source defers cleanly with zero corrupt partial copy ----
+        home_mut = tmp_path / "srv_mutating"
+        srv_mut = _seed_existing_target_server(home_mut)
+        app_mut = cm.import_codex(
+            bundle_path=bundle,
+            apply=True,
+            target_codex_home=srv_mut["target_codex"],
+            target_agents_skills_dir=home_mut / ".agents" / "skills",
+            project_root=home_mut / "research" / "projects",
+            provider="sai",
+        )
+        real_meta = jrnl_mod._sqlite_family_meta
+        tick = {"n": 0}
+
+        def _unstable_sqlite_meta(src_db: Path):
+            files_meta, shm_sig = real_meta(src_db)
+            tick["n"] += 1
+            if src_db.name == "state_5.sqlite" and "" in files_meta:
+                ino, sz, mtime, digest = files_meta[""]
+                files_meta[""] = (ino, sz, mtime + tick["n"], digest)
+            return files_meta, shm_sig
+
+        monkeypatch.setattr(jrnl_mod, "_sqlite_family_meta", _unstable_sqlite_meta)
+        iso_mut = tmp_path / "iso_mut_fail"
+        rb_mut = cm.rollback_migration(Path(app_mut["backup_dir"]), restore_to=iso_mut)
+        assert rb_mut["ok"] is False
+        assert rb_mut["complete"] is False
+        assert rb_mut["status"] == "deferred_source_changed"
+        assert rb_mut["live_target_modified"] is False
+        assert rb_mut["deferred_reason"] == "source_changed_during_snapshot"
+        assert not iso_mut.exists()
+    finally:
+        os.umask(old_umask)
+
 
 
 

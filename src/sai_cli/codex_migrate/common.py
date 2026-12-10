@@ -184,17 +184,103 @@ def assert_path_within_roots(path: Path, allowed_roots: Sequence[Path], *, code:
     return resolved_target
 
 
-def write_bytes_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+def ensure_private_dir(path: Path) -> None:
+    """Create directory (and any missing parents) with explicit 0700 permissions regardless of umask."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(d, 0o700)
+    if path.is_dir() and os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+def private_file_mode(src_path: Path | None = None) -> int:
+    """Return strict owner-only mode (0600 base, preserving owner exec bit as 0700; zero group/other bits)."""
+    if src_path is None:
+        return 0o600
     try:
-        with tmp.open("wb") as fh:
-            fh.write(data)
-            fh.flush()
+        src_mode = stat.S_IMODE(src_path.stat().st_mode)
+    except OSError:
+        return 0o600
+    return (src_mode & 0o700) | 0o600
+
+
+def copy_file_private_readonly(src: Path, dst: Path, *, mode: int | None = None) -> tuple[int, str]:
+    """Copy src -> dst via pure read-only open('rb') creating dst with strict private mode from byte 0."""
+    target_mode = private_file_mode(src) if mode is None else ((mode & 0o700) | 0o600)
+    ensure_private_dir(dst.parent)
+    if dst.exists():
+        dst.unlink()
+    o_bin = getattr(os, "O_BINARY", 0)
+    fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_bin, target_mode)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, target_mode)
+        h = hashlib.sha256()
+        total = 0
+        with src.open("rb") as rfh:
+            for block in iter(lambda: rfh.read(1024 * 1024), b""):
+                h.update(block)
+                view = memoryview(block)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if not n:
+                        raise OSError(f"Short write copying {src} to {dst}")
+                    written += n
+                total += len(block)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    except Exception:
+        os.close(fd)
+        dst.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    return total, h.hexdigest()
+
+
+def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    if mode is not None:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    o_bin = getattr(os, "O_BINARY", 0)
+    try:
+        if mode is not None:
+            tmp.unlink(missing_ok=True)
+            fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_bin, mode)
             try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+                if os.name != "nt":
+                    os.fchmod(fd, mode)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if not n:
+                        raise OSError(f"Short write on {tmp}")
+                    written += n
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+        else:
+            with tmp.open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
         os.replace(tmp, path)
         try:
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
@@ -242,8 +328,8 @@ def append_jsonl_lines(path: Path, lines: Sequence[bytes]) -> None:
             pass
 
 
-def write_json_atomic(path: Path, payload: Any) -> None:
-    write_bytes_atomic(path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+def write_json_atomic(path: Path, payload: Any, *, mode: int | None = None) -> None:
+    write_bytes_atomic(path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=mode)
 
 
 @contextlib.contextmanager

@@ -278,6 +278,54 @@ def _verify_against_bundle(
     return missing
 
 
+def _load_cold_cutover_mapping(codex_dst: Path) -> dict[str, Any] | None:
+    """Detect restore-report.json next to an isolated --restore-to copy for detached cold-cutover verification."""
+    resolved_dst = codex_dst.expanduser().resolve()
+    report_path = resolved_dst.parent / "restore-report.json"
+    if not report_path.is_file() or is_link_or_reparse(report_path):
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if report.get("recovery_mode") != "isolated_copy" or not report.get("ok"):
+        return None
+    mapping = report.get("cold_cutover_mapping")
+    if not isinstance(mapping, dict):
+        return None
+    restored_raw = mapping.get("restored_codex_home") or report.get("restored_codex_home")
+    source_raw = mapping.get("source_codex_home")
+    if not isinstance(restored_raw, str) or not isinstance(source_raw, str):
+        return None
+    try:
+        if Path(restored_raw).expanduser().resolve() != resolved_dst:
+            return None
+    except OSError:
+        return None
+
+    def _opt_path(key: str) -> Path | None:
+        val = mapping.get(key)
+        return Path(val).expanduser() if isinstance(val, str) and val else None
+
+    extras: list[tuple[Path, Path]] = []
+    for item in mapping.get("extra_mappings", []):
+        if isinstance(item, dict) and isinstance(item.get("source"), str) and isinstance(item.get("restored"), str):
+            extras.append((Path(item["source"]).expanduser(), Path(item["restored"]).expanduser()))
+
+    return {
+        "source_home": _opt_path("source_home"),
+        "source_codex_home": Path(source_raw).expanduser(),
+        "restored_codex_home": resolved_dst,
+        "source_agents_skills_dir": _opt_path("source_agents_skills_dir"),
+        "restored_agents_skills_dir": _opt_path("restored_agents_skills_dir"),
+        "source_project_root": _opt_path("source_project_root"),
+        "restored_project_root": _opt_path("restored_project_root"),
+        "catalog_existed_before": bool(mapping.get("catalog_existed_before", False)),
+        "preserved_projects": [str(x) for x in report.get("preserved_projects", []) if isinstance(x, str)],
+        "extra_mappings": extras,
+    }
+
+
 def verify_codex(
     *,
     target_codex_home: Path | None = None,
@@ -287,18 +335,81 @@ def verify_codex(
 ) -> dict[str, Any]:
     """Read-only verification of target SQLite DBs, rollouts, project tree, directories, offsets & catalog."""
     codex_dst = (target_codex_home or default_codex_home()).expanduser()
-    agents_dst = (target_agents_skills_dir or default_agents_skills_dir()).expanduser()
-    target_home = codex_dst.parent if target_codex_home else Path.home()
-    proj_root = (project_root or (target_home / "research" / "projects")).expanduser()
     if not codex_dst.is_dir():
         raise MigrationError(f"Target Codex home does not exist: {codex_dst}", code="target_not_found")
+
+    cold_cutover = _load_cold_cutover_mapping(codex_dst)
+    if target_agents_skills_dir is not None:
+        agents_dst = target_agents_skills_dir.expanduser()
+        if (
+            cold_cutover is not None
+            and cold_cutover.get("source_agents_skills_dir") is not None
+            and cold_cutover.get("restored_agents_skills_dir") is not None
+            and agents_dst == cold_cutover["source_agents_skills_dir"]
+        ):
+            agents_dst = cold_cutover["restored_agents_skills_dir"]
+    elif cold_cutover is not None and cold_cutover.get("restored_agents_skills_dir") is not None:
+        agents_dst = cold_cutover["restored_agents_skills_dir"]
+    else:
+        agents_dst = default_agents_skills_dir().expanduser()
+
+    target_home = codex_dst.parent if target_codex_home else Path.home()
+    if project_root is not None:
+        proj_root = project_root.expanduser()
+        if (
+            cold_cutover is not None
+            and cold_cutover.get("source_project_root") is not None
+            and cold_cutover.get("restored_project_root") is not None
+            and proj_root == cold_cutover["source_project_root"]
+        ):
+            proj_root = cold_cutover["restored_project_root"]
+    elif cold_cutover is not None and cold_cutover.get("restored_project_root") is not None:
+        proj_root = cold_cutover["restored_project_root"]
+    else:
+        proj_root = (target_home / "research" / "projects").expanduser()
+
+    def _resolve_managed_codex_path(raw_path: str) -> Path | None:
+        p = Path(raw_path).expanduser()
+        if cold_cutover is None:
+            return p
+        for prefix in (cold_cutover["source_codex_home"], cold_cutover["restored_codex_home"]):
+            if prefix is None:
+                continue
+            try:
+                return cold_cutover["restored_codex_home"] / p.relative_to(prefix)
+            except ValueError:
+                continue
+        return None
+
+    def _resolve_managed_project_path(raw_path: str) -> tuple[Path, bool]:
+        """Return (path_to_check, is_external_cutover_path) without ever falling back to moved source dirs."""
+        p = Path(raw_path).expanduser()
+        if cold_cutover is None:
+            return p, False
+        src_codex, iso_codex = cold_cutover["source_codex_home"], cold_cutover["restored_codex_home"]
+        try:
+            return iso_codex / p.relative_to(src_codex), False
+        except ValueError:
+            pass
+        src_proj, iso_proj = cold_cutover.get("source_project_root"), cold_cutover.get("restored_project_root")
+        if src_proj is not None and iso_proj is not None:
+            try:
+                return iso_proj / p.relative_to(src_proj), False
+            except ValueError:
+                pass
+        for src_ext, iso_ext in cold_cutover.get("extra_mappings", []):
+            try:
+                return iso_ext / p.relative_to(src_ext), False
+            except ValueError:
+                pass
+        return p, True
 
     issues: list[str] = []
     db_checks: dict[str, Any] = {}
     counts: dict[str, int] = {
         "total_threads": 0, "root_threads": 0, "child_threads": 0, "archived_threads": 0,
         "projects": 0, "project_roots": 0, "threads_assigned_to_project": 0,
-        "missing_rollouts": 0, "windows_project_roots": 0,
+        "missing_rollouts": 0, "missing_attachments": 0, "windows_project_roots": 0,
         "missing_project_root_dirs": 0, "missing_cwd_dirs": 0,
         "projection_offset_mismatches": 0, "history_base_offset_mismatches": 0,
         "db_memories": 0, "memory_files": 0, "custom_skill_files": 0,
@@ -346,26 +457,47 @@ def verify_codex(
                     counts["child_threads" if tid in children else "root_threads"] += 1
                     counts["archived_threads"] += int(bool(row["archived"]))
                     counts["threads_assigned_to_project"] += int(row["project_id"] is not None)
-                    rp = Path(row["rollout_path"])
-                    if not rp.is_file() and not Path(str(rp) + ".zst").is_file():
+                    raw_rp = str(row["rollout_path"] or "")
+                    rp = _resolve_managed_codex_path(raw_rp)
+                    if rp is None or (not rp.is_file() and not Path(str(rp) + ".zst").is_file()):
                         counts["missing_rollouts"] += 1
-                        issues.append(f"Missing rollout file for thread {tid}: {rp}")
+                        issues.append(f"Missing rollout file for thread {tid}: {raw_rp}")
                     cwd_val = row["cwd"] or ""
-                    if is_windows_path(cwd_val) or not Path(cwd_val).is_dir():
+                    if is_windows_path(cwd_val) or not Path(cwd_val).is_absolute():
                         counts["missing_cwd_dirs"] += 1
                         issues.append(f"Thread {tid} cwd directory missing or unmapped: {cwd_val}")
+                    else:
+                        cwd_check, is_ext_cwd = _resolve_managed_project_path(cwd_val)
+                        if not is_ext_cwd and not cwd_check.is_dir():
+                            counts["missing_cwd_dirs"] += 1
+                            issues.append(f"Thread {tid} cwd directory missing or unmapped: {cwd_val}")
+            if "thread_attachments" in st and "payload" in set(table_columns(conn, "thread_attachments")):
+                for (payload_raw,) in conn.execute("SELECT payload FROM thread_attachments"):
+                    if not isinstance(payload_raw, str):
+                        continue
+                    try:
+                        att_obj = json.loads(payload_raw)
+                    except Exception:
+                        continue
+                    if isinstance(att_obj, dict) and isinstance(att_obj.get("path"), str):
+                        att_p = _resolve_managed_codex_path(att_obj["path"])
+                        if att_p is not None and not att_p.is_file():
+                            counts["missing_attachments"] += 1
+                            issues.append(f"Missing managed attachment file: {att_obj['path']}")
             if "projects" in st:
                 target_pids = {r[0] for r in conn.execute("SELECT id FROM projects")}
                 counts["projects"] = len(target_pids)
             if "project_roots" in st:
                 for row in conn.execute("SELECT project_id, path FROM project_roots"):
                     counts["project_roots"] += 1
-                    if is_windows_path(row["path"]):
+                    if is_windows_path(row["path"]) or not Path(row["path"]).is_absolute():
                         counts["windows_project_roots"] += 1
                         issues.append(f"Project {row['project_id']} still has Windows root: {row['path']}")
-                    elif not Path(row["path"]).is_dir():
-                        counts["missing_project_root_dirs"] += 1
-                        issues.append(f"Project {row['project_id']} root directory missing on disk: {row['path']}")
+                    else:
+                        pr_check, is_ext_pr = _resolve_managed_project_path(row["path"])
+                        if not is_ext_pr and not pr_check.is_dir():
+                            counts["missing_project_root_dirs"] += 1
+                            issues.append(f"Project {row['project_id']} root directory missing on disk: {row['path']}")
         finally:
             conn.close()
 
@@ -385,25 +517,33 @@ def verify_codex(
 
     catalog_path = proj_root / "catalog.json"
     catalog_ok, catalog_projects = True, 0
-    if counts["projects"] > 0:
+    if cold_cutover is not None:
+        expected_cat_pids = set(cold_cutover["preserved_projects"])
+        expect_catalog = bool(expected_cat_pids) or bool(cold_cutover.get("catalog_existed_before"))
+    else:
+        expected_cat_pids = target_pids
+        expect_catalog = counts["projects"] > 0
+
+    if catalog_path.is_file() or expect_catalog:
         if catalog_path.is_file():
             cat = json.loads(catalog_path.read_text(encoding="utf-8"))
             cat_entries = cat.get("projects", [])
             catalog_projects = len(cat_entries)
             cat_pids = {e.get("project_id") for e in cat_entries if isinstance(e, dict)}
-            for missing_pid in sorted(target_pids - cat_pids):
+            for missing_pid in sorted(expected_cat_pids - cat_pids):
                 catalog_ok = False
                 issues.append(f"Project missing from distributed catalog: {missing_pid}")
             for entry in cat_entries:
-                ws = Path(entry["cloud_workspace"])
-                if not ws.is_dir() or not (ws / "DATA-LOCATIONS.md").is_file():
+                ws_check, is_ext_ws = _resolve_managed_project_path(entry["cloud_workspace"])
+                if not is_ext_ws and (not ws_check.is_dir() or not (ws_check / "DATA-LOCATIONS.md").is_file()):
                     catalog_ok = False
                     issues.append(f"Missing cloud workspace or DATA-LOCATIONS.md for {entry.get('name')}")
                 for troot in entry.get("target_roots", []):
-                    if not Path(troot).is_dir():
+                    tr_check, is_ext_tr = _resolve_managed_project_path(troot)
+                    if not is_ext_tr and not tr_check.is_dir():
                         catalog_ok = False
                         issues.append(f"Missing mapped project root directory for {entry.get('name')}: {troot}")
-        else:
+        elif expect_catalog:
             catalog_ok = False
             issues.append(f"Expected distributed data catalog missing: {catalog_path}")
 
@@ -419,6 +559,8 @@ def verify_codex(
 
     return {
         "ok": len(issues) == 0, "action": "verify", "target_codex_home": str(codex_dst),
+        "cold_cutover_copy": cold_cutover is not None,
+        "cold_cutover_source_codex_home": str(cold_cutover["source_codex_home"]) if cold_cutover is not None else None,
         "databases": db_checks, "counts": counts,
         "catalog": {"path": str(catalog_path), "ok": catalog_ok, "projects": catalog_projects},
         "bundle_check": bundle_check, "issues": issues,
@@ -559,7 +701,13 @@ def format_human_summary(result: dict[str, Any]) -> str:
             *(f"  ISSUE:     {issue}" for issue in result.get("issues", [])),
         ])
     elif action == "rollback":
-        if result.get("recovery_mode") == "isolated_copy":
+        if result.get("status") == "deferred_source_changed":
+            lines.extend([
+                f"Isolated-copy rollback DEFERRED (source files kept changing during snapshot): live CODEX_HOME untouched ({result['backup_dir']})",
+                f"  Detail:    {result.get('deferred_detail', 'source_changed_during_snapshot')}",
+                "  Next step: retry --restore-to once writes settle, or stop Codex and run offline in-place rollback.",
+            ])
+        elif result.get("recovery_mode") == "isolated_copy":
             cost = result.get("isolated_copy_cost", {})
             lines.extend([
                 f"Isolated-copy rollback completed into {result['restore_to']} (live CODEX_HOME untouched)",

@@ -40,11 +40,13 @@ from .common import (
     classify_sqlite_db,
     default_agents_skills_dir,
     default_codex_home,
+    ensure_private_dir,
     ensure_safe_zip_member,
     is_link_or_reparse,
     is_windows_path,
     open_sqlite_readonly,
     parse_rollout_ids,
+    private_file_mode,
     sha256_file,
     snapshot_sqlite,
     table_columns,
@@ -1381,11 +1383,13 @@ def _apply_live_locked(
             return None
         rel = f"files/{tag}"
         dest = backup_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(dest.parent)
         if target.suffix.lower() == ".sqlite":
             snapshot_sqlite(target, dest)
+            if os.name != "nt" and dest.is_file():
+                os.chmod(dest, 0o600)
         else:
-            write_bytes_atomic(dest, target.read_bytes())
+            write_bytes_atomic(dest, target.read_bytes(), mode=private_file_mode(target))
         return rel
 
     planned_new_records: list[dict[str, Any]] = []
