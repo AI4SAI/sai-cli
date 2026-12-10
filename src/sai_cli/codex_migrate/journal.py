@@ -46,13 +46,37 @@ def thread_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def next_journal_seq(codex_dst: Path) -> int:
+    """Return a strictly monotonic sequence number for new journals under .sai-migrate.lock."""
+    backups_root = codex_dst / "migration-backups"
+    if not backups_root.is_dir() or is_link_or_reparse(backups_root):
+        return 1
+    max_seq = 0
+    for entry in backups_root.iterdir():
+        if not entry.is_dir() or is_link_or_reparse(entry):
+            continue
+        jpath = entry / "journal.json"
+        if not jpath.is_file() or is_link_or_reparse(jpath):
+            continue
+        try:
+            journal = json.loads(jpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if journal.get("schema") != JOURNAL_SCHEMA:
+            continue
+        seq = journal.get("journal_seq")
+        if isinstance(seq, int) and seq > max_seq:
+            max_seq = seq
+    return max_seq + 1
+
+
 def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]:
     """Return latest committed migration baseline fingerprint per thread from completed journals."""
     backups_root = codex_dst / "migration-backups"
     if not backups_root.is_dir() or is_link_or_reparse(backups_root):
         return {}
     expected_codex = codex_dst.expanduser().resolve()
-    entries: list[tuple[str, str, dict[str, Any]]] = []
+    entries: list[tuple[int, str, str, dict[str, Any]]] = []
     for entry in backups_root.iterdir():
         if not entry.is_dir() or is_link_or_reparse(entry):
             continue
@@ -73,10 +97,11 @@ def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]
                 continue
         except OSError:
             continue
-        entries.append((str(journal.get("created_at") or ""), entry.name, journal))
+        seq = journal.get("journal_seq")
+        entries.append((seq if isinstance(seq, int) else 0, str(journal.get("created_at") or ""), entry.name, journal))
 
     baselines: dict[str, dict[str, Any]] = {}
-    for _, _, journal in sorted(entries, key=lambda item: (item[0], item[1])):
+    for _, _, _, journal in sorted(entries, key=lambda item: (item[0], item[1], item[2])):
         state_meta = journal.get("written_sqlite", {}).get("state", {})
         if not isinstance(state_meta, dict):
             continue
@@ -934,8 +959,8 @@ def recover_incomplete_journals_locked(codex_dst: Path) -> list[dict[str, Any]]:
     backups_root = codex_dst / "migration-backups"
     if not backups_root.is_dir() or is_link_or_reparse(backups_root):
         return []
-    recovered: list[dict[str, Any]] = []
-    for entry in sorted(backups_root.iterdir(), key=lambda p: p.name):
+    pending: list[tuple[int, str, str, Path, Path, dict[str, Any]]] = []
+    for entry in backups_root.iterdir():
         if not entry.is_dir() or is_link_or_reparse(entry):
             continue
         jpath = entry / "journal.json"
@@ -949,6 +974,11 @@ def recover_incomplete_journals_locked(codex_dst: Path) -> list[dict[str, Any]]:
             continue
         if journal.get("status") not in {"in_progress", "failed"}:
             continue
+        seq = journal.get("journal_seq")
+        pending.append((seq if isinstance(seq, int) else 0, str(journal.get("created_at") or ""), entry.name, entry, jpath, journal))
+
+    recovered: list[dict[str, Any]] = []
+    for _, _, _, entry, jpath, journal in sorted(pending, key=lambda item: (item[0], item[1], item[2]), reverse=True):
         allowed_roots = _validated_allowed_roots(entry.resolve(), journal)
         res = _execute_rollback_locked(
             entry.resolve(), jpath, journal, allowed_roots, final_status="rolled_back_by_retry"

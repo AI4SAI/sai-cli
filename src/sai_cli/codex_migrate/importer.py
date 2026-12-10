@@ -56,6 +56,7 @@ from .common import (
 )
 from .journal import (
     load_migrated_thread_baselines,
+    next_journal_seq,
     recover_incomplete_journals_locked,
     rollback_migration,
     thread_fingerprint,
@@ -1369,7 +1370,8 @@ def _apply_live_locked(
             })
 
     # Prepare backup directory & disaster-recovery snapshots BEFORE writing a single target byte
-    backup_id = f"{stamp}-{uuid.uuid4().hex[:6]}"
+    journal_seq = next_journal_seq(codex_dst)
+    backup_id = f"{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex[:6]}"
     backup_dir = codex_dst / "migration-backups" / backup_id
     (backup_dir / "files").mkdir(parents=True, exist_ok=True)
     journal_path = backup_dir / "journal.json"
@@ -1469,6 +1471,7 @@ def _apply_live_locked(
     journal: dict[str, Any] = {
         "schema": JOURNAL_SCHEMA,
         "status": "in_progress",
+        "journal_seq": journal_seq,
         "backup_id": backup_id,
         "created_at": utc_now_iso(),
         "updated_at": utc_now_iso(),
