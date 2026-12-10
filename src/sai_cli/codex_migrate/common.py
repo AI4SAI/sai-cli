@@ -196,9 +196,50 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
             except OSError:
                 pass
         os.replace(tmp, path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def append_jsonl_lines(path: Path, lines: Sequence[bytes]) -> None:
+    """Append complete newline-terminated JSONL records with native unbuffered O_APPEND semantics."""
+    if not lines:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    need_leading_nl = False
+    if path.is_file():
+        try:
+            with path.open("rb") as rfh:
+                rfh.seek(0, os.SEEK_END)
+                if rfh.tell() > 0:
+                    rfh.seek(-1, os.SEEK_END)
+                    need_leading_nl = rfh.read(1) != b"\n"
+        except OSError:
+            pass
+    with path.open("ab", buffering=0) as fh:
+        for idx, raw_line in enumerate(lines):
+            line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
+            if idx == 0 and need_leading_nl:
+                line = b"\n" + line
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = fh.write(view[written:])
+                if not n:
+                    raise OSError(f"Short write appending to {path}")
+                written += n
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
 
 
 def write_json_atomic(path: Path, payload: Any) -> None:

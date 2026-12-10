@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from .common import (
     MigrationError,
     ZstdCodec,
     acquire_migration_lock,
+    append_jsonl_lines,
     assert_path_within_roots,
     assert_safe_rel_path,
     classify_sqlite_db,
@@ -54,6 +55,7 @@ from .common import (
     write_json_atomic,
 )
 from .journal import (
+    load_migrated_thread_baselines,
     recover_incomplete_journals_locked,
     rollback_migration,
     thread_fingerprint,
@@ -248,6 +250,7 @@ def _analyze_live_target(
 
     src_turns = _read_turns_by_seg(src_hist)
     dst_turns = _read_turns_by_seg(target_hist)
+    baselines = load_migrated_thread_baselines(codex_dst)
 
     segs_by_owner: dict[str, list[ConvertedSegment]] = collections.defaultdict(list)
     for conv in converted.values():
@@ -308,15 +311,66 @@ def _analyze_live_target(
             all_identical = False
             reasons.append("source_has_new_turns")
 
-        expected_rp = res.get("target_rollout_path") or srow.get("rollout_path")
-        expected_provider = provider or srow.get("model_provider")
+        expected_meta = {
+            "rollout_path": res.get("target_rollout_path") or srow.get("rollout_path"),
+            "cwd": res.get("target_cwd") or srow.get("cwd"),
+            "project_id": res.get("project_id") if res.get("project_id") is not None else srow.get("project_id"),
+            "model_provider": provider or srow.get("model_provider"),
+            "title": srow.get("title"),
+            "name": srow.get("name"),
+            "archived": srow.get("archived"),
+            "archived_at": srow.get("archived_at"),
+            "updated_at": srow.get("updated_at"),
+            "tokens_used": srow.get("tokens_used"),
+        }
+
+        # Three-way ancestor baseline check: never let --update-existing silently clobber
+        # target-modified titles or metadata that source is not based on.
+        base_fp = baselines.get(tid)
+        if base_fp is not None:
+            for field in (
+                "title",
+                "name",
+                "archived",
+                "archived_at",
+                "cwd",
+                "project_id",
+                "model_provider",
+                "updated_at",
+                "tokens_used",
+                "rollout_path",
+            ):
+                if field not in base_fp:
+                    continue
+                live_val = lrow.get(field)
+                base_val = base_fp.get(field)
+                src_val = expected_meta.get(field)
+                if live_val != base_val and src_val != live_val:
+                    all_identical = False
+                    can_ff = False
+                    reasons.append(f"target_{field}_modified")
+        else:
+            for field in ("title", "name", "archived", "cwd", "project_id"):
+                if lrow.get(field) != expected_meta.get(field):
+                    all_identical = False
+                    can_ff = False
+                    reasons.append(f"target_{field}_differs")
+            if (lrow.get("tokens_used") or 0) > (srow.get("tokens_used") or 0):
+                all_identical = False
+                can_ff = False
+                reasons.append("target_metadata_newer")
+
         meta_diff = (
-            lrow.get("rollout_path") != expected_rp
-            or lrow.get("updated_at") != srow.get("updated_at")
-            or lrow.get("tokens_used") != srow.get("tokens_used")
-            or lrow.get("title") != srow.get("title")
-            or lrow.get("archived") != srow.get("archived")
-            or (expected_provider and lrow.get("model_provider") != expected_provider)
+            lrow.get("rollout_path") != expected_meta["rollout_path"]
+            or lrow.get("updated_at") != expected_meta["updated_at"]
+            or lrow.get("tokens_used") != expected_meta["tokens_used"]
+            or lrow.get("title") != expected_meta["title"]
+            or lrow.get("name") != expected_meta["name"]
+            or lrow.get("archived") != expected_meta["archived"]
+            or lrow.get("archived_at") != expected_meta["archived_at"]
+            or lrow.get("cwd") != expected_meta["cwd"]
+            or lrow.get("project_id") != expected_meta["project_id"]
+            or (expected_meta["model_provider"] and lrow.get("model_provider") != expected_meta["model_provider"])
         )
         if meta_diff:
             all_identical = False
@@ -389,6 +443,7 @@ def _live_merge_state_db(
     conflicted_tids: set[str],
     updated_rollouts_by_tid: dict[str, list[dict[str, Any]]],
     backup_rel_path: str | None,
+    pre_commit_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Incrementally merge into LIVE target state DB inside BEGIN IMMEDIATE."""
     if not target_db.is_file():
@@ -496,13 +551,14 @@ def _live_merge_state_db(
                 if tid in live_rows:
                     if tid in fast_forward_tids:
                         before_row = live_rows[tid]
-                        upd_cols = [c for c in ("rollout_path", "updated_at", "tokens_used", "title", "archived", "archived_at", "cwd", "project_id", "model_provider") if c in dst_cols_set and c in rec]
+                        upd_cols = [c for c in ("rollout_path", "updated_at", "tokens_used", "title", "name", "archived", "archived_at", "cwd", "project_id", "model_provider") if c in dst_cols_set and c in rec]
                         assigns = ", ".join(f'"{c}" = ?' for c in upd_cols)
                         dconn.execute(f"UPDATE threads SET {assigns} WHERE id = ?", [rec[c] for c in upd_cols] + [before_row["id"]])
                         after_row = dict(dconn.execute("SELECT * FROM threads WHERE id = ?", (before_row["id"],)).fetchone())
                         updated += 1
                         journal_rec["updated_threads"][tid] = {
                             "before_row": before_row,
+                            "before_fingerprint": thread_fingerprint(before_row),
                             "after_fingerprint": thread_fingerprint(after_row),
                             "segment_ids": [c.info.segment_id for c in segs_by_owner.get(tid, [])],
                             "updated_rollouts": updated_rollouts_by_tid.get(tid, []),
@@ -599,6 +655,8 @@ def _live_merge_state_db(
         if (fk := dconn.execute("PRAGMA foreign_key_check").fetchall()):
             dconn.rollback()
             raise MigrationError(f"Merged state DB foreign key check failed ({len(fk)} violations)", code="sqlite_fk_failed")
+        if pre_commit_cb is not None:
+            pre_commit_cb(journal_rec)
         dconn.commit()
     except Exception:
         try:
@@ -622,6 +680,7 @@ def _live_merge_thread_history_db(
     conflicted_sids: set[str],
     fast_forward_tids: set[str],
     backup_rel_path: str | None,
+    pre_commit_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not target_db.is_file():
         _init_empty_target_db(src_db, target_db)
@@ -742,6 +801,8 @@ def _live_merge_thread_history_db(
         if (chk := dconn.execute("PRAGMA integrity_check").fetchone()[0]) != "ok":
             dconn.rollback()
             raise MigrationError(f"Merged thread_history DB integrity check failed: {chk}", code="sqlite_integrity_failed")
+        if pre_commit_cb is not None:
+            pre_commit_cb(jrec)
         dconn.commit()
     except Exception:
         try:
@@ -764,6 +825,7 @@ def _live_merge_simple_db(
     excluded: set[str],
     conflicted_tids: set[str],
     backup_rel_path: str | None,
+    pre_commit_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not target_db.is_file():
         _init_empty_target_db(src_db, target_db)
@@ -771,7 +833,12 @@ def _live_merge_simple_db(
     sconn.row_factory = sqlite3.Row
     dconn = sqlite3.connect(str(target_db), timeout=30.0)
     stats: dict[str, Any] = {}
-    jrec: dict[str, Any] = {"db_path": str(target_db), "existed_before": existed_before, "backup_rel_path": backup_rel_path}
+    jrec: dict[str, Any] = {
+        "db_path": str(target_db),
+        "existed_before": existed_before,
+        "backup_rel_path": backup_rel_path,
+        "inserted_misc_rows": {},
+    }
     if db_kind == "memories":
         jrec["inserted_stage1"] = []
     elif db_kind == "goals":
@@ -784,9 +851,11 @@ def _live_merge_simple_db(
             cols = [c for c in table_columns(sconn, tbl) if c in set(table_columns(dconn, tbl))]
             if not cols:
                 continue
+            pk_cols = [c for c in table_pk_columns(dconn, tbl) if c in cols]
             col_sql = ", ".join(f'"{c}"' for c in cols)
             sql = f'INSERT OR IGNORE INTO "{tbl}" ({col_sql}) VALUES ({", ".join("?" for _ in cols)})'
             ins = sk = 0
+            misc_rows: list[dict[str, Any]] = []
             for row in sconn.execute(f'SELECT {col_sql} FROM "{tbl}"'):
                 tid = str(row["thread_id"]).lower() if "thread_id" in cols and row["thread_id"] is not None else ""
                 if tid and tid in conflicted_tids:
@@ -801,12 +870,18 @@ def _live_merge_simple_db(
                         jrec["inserted_goals"].append(row["thread_id"])
                     elif tbl == "thread_goal_continuation_deferrals" and tid:
                         jrec["inserted_deferrals"].append(row["thread_id"])
+                    elif pk_cols:
+                        misc_rows.append({"pk_cols": pk_cols, "pk_vals": [row[c] for c in pk_cols], "thread_id": tid})
                 else:
                     sk += 1
+            if misc_rows:
+                jrec["inserted_misc_rows"][tbl] = misc_rows
             stats[tbl] = {"inserted": ins, "skipped_existing": sk}
         if (chk := dconn.execute("PRAGMA integrity_check").fetchone()[0]) != "ok":
             dconn.rollback()
             raise MigrationError(f"Merged DB {src_db.name} integrity check failed: {chk}", code="sqlite_integrity_failed")
+        if pre_commit_cb is not None:
+            pre_commit_cb(jrec)
         dconn.commit()
     except Exception:
         try:
@@ -831,9 +906,8 @@ def _compute_jsonl_delta(
     *,
     is_session_index: bool,
     conflicted_tids: set[str],
-) -> tuple[bytes, list[dict[str, Any]]]:
-    """Read LIVE JSONL file and return (full_new_bytes, list_of_added_line_records)."""
-    existing_lines: list[bytes] = []
+) -> tuple[list[bytes], list[dict[str, Any]]]:
+    """Read LIVE JSONL file and return (new_lines_to_append, list_of_added_line_records)."""
     seen_keys: set[Any] = set()
 
     def _extract(raw: bytes) -> tuple[Any, str]:
@@ -857,7 +931,6 @@ def _compute_jsonl_delta(
                     continue
                 key, _ = _extract(s)
                 seen_keys.add(key)
-                existing_lines.append(s + b"\n")
 
     added_lines: list[bytes] = []
     added_meta: list[dict[str, Any]] = []
@@ -876,11 +949,11 @@ def _compute_jsonl_delta(
                 added_lines.append(s + b"\n")
                 added_meta.append({"sha256": hashlib.sha256(s).hexdigest(), "thread_id": tid})
 
-    return b"".join(existing_lines) + b"".join(added_lines), added_meta
+    return added_lines, added_meta
 
 
-def _write_jsonl_index_file(dst_file: Path, data: bytes) -> None:
-    write_bytes_atomic(dst_file, data)
+def _append_jsonl_index_file(dst_file: Path, append_lines: Sequence[bytes]) -> None:
+    append_jsonl_lines(dst_file, append_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1102,29 +1175,43 @@ def _apply_live_locked(
             write_bytes_atomic(dest, target.read_bytes())
         return rel
 
-    planned_file_records: list[dict[str, Any]] = []
+    planned_new_records: list[dict[str, Any]] = []
     for idx, item in enumerate(planned_new):
         bk_rel = _snapshot_backup(item["dst"], f"replaced/{idx}-{item['dst'].name}") if item["existed_before"] else None
-        planned_file_records.append({
-            "path": str(item["dst"]), "sha256_after": item["sha256_after"],
+        sha_before = sha256_file(item["dst"]) if item["existed_before"] and item["dst"].is_file() else None
+        planned_new_records.append({
+            "path": str(item["dst"]), "sha256_after": item["sha256_after"], "sha256_before": sha_before,
             "owner_thread_id": item["owner_thread_id"], "owner_project_id": item["owner_project_id"],
             "existed_before": item["existed_before"], "backup_rel_path": bk_rel,
-        })
-    for idx, dl in enumerate(data_loc_writes):
-        bk_rel = _snapshot_backup(dl["path"], f"data-loc/{idx}-{dl['owner_project_id']}.md") if dl["existed_before"] else None
-        planned_file_records.append({
-            "path": str(dl["path"]), "sha256_after": dl["sha256_after"],
-            "owner_thread_id": None, "owner_project_id": dl["owner_project_id"],
-            "existed_before": dl["existed_before"], "backup_rel_path": bk_rel,
         })
 
     # Back up pre-update rollouts for --update-existing fast-forward threads
     ff_backups: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    planned_ff_records: list[dict[str, Any]] = []
     for idx, item in enumerate(planned_ff):
+        sha_before = sha256_file(item["dst"])
         bk_rel = _snapshot_backup(item["dst"], f"ff-rollout/{idx}-{item['dst'].name}")
         ff_backups[item["owner_thread_id"]].append({
-            "path": str(item["dst"]), "backup_rel_path": bk_rel, "sha256_after": item["sha256_after"],
+            "path": str(item["dst"]), "backup_rel_path": bk_rel,
+            "sha256_before": sha_before, "sha256_after": item["sha256_after"],
         })
+        planned_ff_records.append({
+            "path": str(item["dst"]), "sha256_after": item["sha256_after"], "sha256_before": sha_before,
+            "owner_thread_id": item["owner_thread_id"], "owner_project_id": None,
+            "existed_before": True, "backup_rel_path": bk_rel,
+        })
+
+    planned_dl_records: list[dict[str, Any]] = []
+    for idx, dl in enumerate(data_loc_writes):
+        bk_rel = _snapshot_backup(dl["path"], f"data-loc/{idx}-{dl['owner_project_id']}.md") if dl["existed_before"] else None
+        sha_before = sha256_file(dl["path"]) if dl["existed_before"] and dl["path"].is_file() else None
+        planned_dl_records.append({
+            "path": str(dl["path"]), "sha256_after": dl["sha256_after"], "sha256_before": sha_before,
+            "owner_thread_id": None, "owner_project_id": dl["owner_project_id"],
+            "existed_before": dl["existed_before"], "backup_rel_path": bk_rel,
+        })
+
+    planned_file_records = [*planned_new_records, *planned_ff_records, *planned_dl_records]
 
     # Pre-snapshot target DBs (disaster recovery) & build planned DB specs
     db_targets: dict[str, tuple[Path, Path, bool, str | None]] = {}
@@ -1153,56 +1240,12 @@ def _apply_live_locked(
             planned_jsonl_ops.append((src_aux, dst_aux, is_sess, existed, added_meta))
             planned_jsonl_records.append({"path": str(dst_aux), "existed_before": existed, "lines": added_meta})
 
-    # Pre-populate planned_sqlite candidate IDs so even a hard kill right after DB commit can roll back cleanly
-    planned_state_threads: dict[str, Any] = {}
-    planned_state_projects: dict[str, Any] = {}
-    if "state" in db_targets:
-        segs_by_owner_all: dict[str, list[ConvertedSegment]] = collections.defaultdict(list)
-        for c in converted.values():
-            segs_by_owner_all[c.info.owner_id].append(c)
-        for tid, srow in source_threads.items():
-            if tid in analysis["live_threads"] or tid in analysis["conflicted_tids"]:
-                continue
-            res = resolutions.get(tid, {})
-            expected_row = dict(srow)
-            if res.get("target_rollout_path"):
-                expected_row["rollout_path"] = res["target_rollout_path"]
-            if res.get("target_cwd"):
-                expected_row["cwd"] = res["target_cwd"]
-            if res.get("project_id") is not None:
-                expected_row["project_id"] = res["project_id"]
-            if provider:
-                expected_row["model_provider"] = provider
-            planned_state_threads[tid] = {
-                "fingerprint": thread_fingerprint(expected_row),
-                "segment_ids": [c.info.segment_id for c in segs_by_owner_all.get(tid, [])],
-                "rollout_files": [
-                    {"path": str(codex_dst / c.info.target_rel_path), "sha256_after": sha256_file(c.converted_path)}
-                    for c in segs_by_owner_all.get(tid, [])
-                ],
-            }
-        existing_proj_ids: set[str] = set()
-        if db_targets["state"][2]:
-            pconn = open_sqlite_readonly(db_targets["state"][1])
-            try:
-                if "projects" in set(table_names(pconn)):
-                    existing_proj_ids = {r[0] for r in pconn.execute("SELECT id FROM projects")}
-            finally:
-                pconn.close()
-        for p in plans:
-            if p.project_id not in existing_proj_ids:
-                planned_state_projects[p.project_id] = {
-                    "name": p.name, "metadata": p.metadata,
-                    "position": p.position, "target_roots": list(p.target_roots),
-                }
-
+    # Record initial DB existence metadata; exact committed PK manifests for every DB are persisted
+    # to journal.json via pre_commit_cb strictly BEFORE each SQLite COMMIT.
     planned_sqlite_map: dict[str, Any] = {
         kind: {"db_path": str(dst_db), "existed_before": existed, "backup_rel_path": bk_rel}
         for kind, (_, dst_db, existed, bk_rel) in db_targets.items()
     }
-    if "state" in planned_sqlite_map:
-        planned_sqlite_map["state"]["inserted_threads"] = planned_state_threads
-        planned_sqlite_map["state"]["inserted_projects"] = planned_state_projects
 
     # WRITE-AHEAD ATOMIC JOURNAL BEFORE ANY TARGET MUTATION!
     journal: dict[str, Any] = {
@@ -1230,6 +1273,11 @@ def _apply_live_locked(
     }
     write_json_atomic(journal_path, journal)
 
+    def _persist_sqlite_pre_commit(kind: str, jrec: dict[str, Any]) -> None:
+        journal["written_sqlite"][kind] = jrec
+        journal["updated_at"] = utc_now_iso()
+        write_json_atomic(journal_path, journal)
+
     db_results: dict[str, Any] = {}
     try:
         # Phase 1: Create directories (including ALL multi-root target dirs & mapped cwds)
@@ -1242,62 +1290,60 @@ def _apply_live_locked(
         # Phase 2: Write rollout & asset files (and fast-forward rollout updates atomically)
         for idx, item in enumerate(planned_new):
             write_bytes_atomic(item["dst"], item["src"].read_bytes())
-            journal["written_files"].append(planned_file_records[idx])
-        for item in planned_ff:
+            journal["written_files"].append(planned_new_records[idx])
+        for idx, item in enumerate(planned_ff):
             write_bytes_atomic(item["dst"], item["src"].read_bytes())
+            journal["written_files"].append(planned_ff_records[idx])
         journal["updated_at"] = utc_now_iso()
         write_json_atomic(journal_path, journal)
 
-        # Phase 3: Live incremental SQLite merges inside BEGIN IMMEDIATE
+        # Phase 3: Live incremental SQLite merges inside BEGIN IMMEDIATE with pre-commit journal fsync
         if "state" in db_targets:
             s_p, d_p, existed, bk = db_targets["state"]
-            st_stats, st_jrec = _live_merge_state_db(
+            st_stats, _ = _live_merge_state_db(
                 src_db=s_p, target_db=d_p, existed_before=existed, plans=plans,
                 resolutions=resolutions, converted=converted, provider=provider,
                 target_codex=codex_dst, fast_forward_tids=analysis["fast_forward_tids"],
                 conflicted_tids=analysis["conflicted_tids"],
                 updated_rollouts_by_tid=ff_backups, backup_rel_path=bk,
+                pre_commit_cb=lambda rec: _persist_sqlite_pre_commit("state", rec),
             )
             db_results["state"] = st_stats
-            journal["written_sqlite"]["state"] = st_jrec
-            journal["updated_at"] = utc_now_iso()
-            write_json_atomic(journal_path, journal)
 
         if "thread_history" in db_targets:
             s_p, d_p, existed, bk = db_targets["thread_history"]
-            h_stats, h_jrec = _live_merge_thread_history_db(
+            h_stats, _ = _live_merge_thread_history_db(
                 src_db=s_p, target_db=d_p, existed_before=existed,
                 converted=converted, conflicted_sids=analysis["conflicted_sids"],
                 fast_forward_tids=analysis["fast_forward_tids"], backup_rel_path=bk,
+                pre_commit_cb=lambda rec: _persist_sqlite_pre_commit("thread_history", rec),
             )
             db_results["thread_history"] = h_stats
-            journal["written_sqlite"]["thread_history"] = h_jrec
-            journal["updated_at"] = utc_now_iso()
-            write_json_atomic(journal_path, journal)
 
         for kind, excl in (("memories", EXCL_MEM_TABLES), ("goals", EXCL_SYS_TABLES)):
             if kind in db_targets:
                 s_p, d_p, existed, bk = db_targets[kind]
-                k_stats, k_jrec = _live_merge_simple_db(
+                k_stats, _ = _live_merge_simple_db(
                     db_kind=kind, src_db=s_p, target_db=d_p, existed_before=existed,
                     excluded=excl, conflicted_tids=analysis["conflicted_tids"], backup_rel_path=bk,
+                    pre_commit_cb=lambda rec, k=kind: _persist_sqlite_pre_commit(k, rec),
                 )
                 db_results[kind] = k_stats
-                journal["written_sqlite"][kind] = k_jrec
-                journal["updated_at"] = utc_now_iso()
-                write_json_atomic(journal_path, journal)
 
-        # Phase 4: Re-read LIVE JSONL files right before writing so concurrent appends are preserved
+        # Phase 4: Native O_APPEND for JSONL indexes (never os.replace; preserves concurrent appends)
         for src_aux, dst_aux, is_sess, existed, _ in planned_jsonl_ops:
-            live_bytes, live_added = _compute_jsonl_delta(
+            append_lines, live_added = _compute_jsonl_delta(
                 dst_aux, src_aux, is_session_index=is_sess, conflicted_tids=analysis["conflicted_tids"]
             )
             if not live_added:
                 continue
-            _write_jsonl_index_file(dst_aux, live_bytes)
-            journal["written_jsonl_appends"].append({"path": str(dst_aux), "existed_before": existed, "lines": live_added})
+            existed_before_append = existed or dst_aux.is_file()
+            journal["written_jsonl_appends"].append(
+                {"path": str(dst_aux), "existed_before": existed_before_append, "lines": live_added}
+            )
             journal["updated_at"] = utc_now_iso()
             write_json_atomic(journal_path, journal)
+            _append_jsonl_index_file(dst_aux, append_lines)
 
         # Phase 5: Re-read LIVE catalog.json before merging & write per-project DATA-LOCATIONS.md
         if plans:
@@ -1307,10 +1353,9 @@ def _apply_live_locked(
             )
             write_json_atomic(catalog_path, live_catalog)
             journal["written_catalog"] = journal["planned_catalog"]
-            offset = len(planned_new)
             for idx, dl in enumerate(data_loc_writes):
                 write_bytes_atomic(dl["path"], dl["bytes"])
-                journal["written_files"].append(planned_file_records[offset + idx])
+                journal["written_files"].append(planned_dl_records[idx])
 
         journal["status"] = "completed"
         journal["updated_at"] = utc_now_iso()
@@ -1319,7 +1364,10 @@ def _apply_live_locked(
         journal["status"] = "failed"
         journal["error"] = str(exc)
         journal["updated_at"] = utc_now_iso()
-        write_json_atomic(journal_path, journal)
+        try:
+            write_json_atomic(journal_path, journal)
+        except OSError:
+            pass
         if isinstance(exc, MigrationError):
             exc.backup_dir = str(backup_dir)
             raise

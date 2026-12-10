@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from .common import (
     JOURNAL_SCHEMA,
     MigrationError,
     acquire_migration_lock,
+    append_jsonl_lines,
     assert_path_within_roots,
     assert_safe_rel_path,
     is_link_or_reparse,
@@ -35,10 +37,55 @@ def thread_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
         "updated_at": row.get("updated_at"),
         "tokens_used": row.get("tokens_used"),
         "archived": row.get("archived"),
+        "archived_at": row.get("archived_at"),
         "cwd": row.get("cwd"),
         "project_id": row.get("project_id"),
+        "model_provider": row.get("model_provider"),
         "rollout_path": row.get("rollout_path"),
     }
+
+
+def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]:
+    """Return latest committed migration baseline fingerprint per thread from completed journals."""
+    backups_root = codex_dst / "migration-backups"
+    if not backups_root.is_dir() or is_link_or_reparse(backups_root):
+        return {}
+    expected_codex = codex_dst.expanduser().resolve()
+    entries: list[tuple[str, str, dict[str, Any]]] = []
+    for entry in backups_root.iterdir():
+        if not entry.is_dir() or is_link_or_reparse(entry):
+            continue
+        jpath = entry / "journal.json"
+        if not jpath.is_file() or is_link_or_reparse(jpath):
+            continue
+        try:
+            journal = json.loads(jpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if journal.get("schema") != JOURNAL_SCHEMA or journal.get("status") != "completed":
+            continue
+        raw_home = journal.get("target_codex_home")
+        if not isinstance(raw_home, str) or not raw_home:
+            continue
+        try:
+            if Path(raw_home).expanduser().resolve() != expected_codex:
+                continue
+        except OSError:
+            continue
+        entries.append((str(journal.get("created_at") or ""), entry.name, journal))
+
+    baselines: dict[str, dict[str, Any]] = {}
+    for _, _, journal in sorted(entries, key=lambda item: (item[0], item[1])):
+        state_meta = journal.get("written_sqlite", {}).get("state", {})
+        if not isinstance(state_meta, dict):
+            continue
+        for tid, rec in state_meta.get("inserted_threads", {}).items():
+            if isinstance(rec, dict) and isinstance(rec.get("fingerprint"), dict):
+                baselines[str(tid).lower()] = rec["fingerprint"]
+        for tid, urec in state_meta.get("updated_threads", {}).items():
+            if isinstance(urec, dict) and isinstance(urec.get("after_fingerprint"), dict):
+                baselines[str(tid).lower()] = urec["after_fingerprint"]
+    return baselines
 
 
 def _validated_backup_file(bdir: Path, rel_path: str) -> Path:
@@ -197,14 +244,21 @@ def _detect_preserved_threads(
         seg_ids = [s.lower() for s in urec.get("segment_ids", [tid])]
         live = live_rows.get(tid)
         modified = False
-        if live is not None and thread_fingerprint(live) != urec.get("after_fingerprint"):
-            modified = True
+        if live is not None:
+            live_fp = thread_fingerprint(live)
+            after_fp = urec.get("after_fingerprint")
+            before_fp = urec.get("before_fingerprint") or (
+                thread_fingerprint(urec["before_row"]) if isinstance(urec.get("before_row"), dict) else None
+            )
+            if live_fp != after_fp and (before_fp is None or live_fp != before_fp):
+                modified = True
         if not modified:
             for r_info in urec.get("updated_rollouts", []):
                 rp = Path(r_info["path"])
                 if rp.is_file():
                     assert_path_within_roots(rp, allowed_roots)
-                    if sha256_file(rp) != r_info["sha256_after"]:
+                    cur_sha = sha256_file(rp)
+                    if cur_sha != r_info["sha256_after"] and cur_sha != r_info.get("sha256_before"):
                         modified = True
                         break
         if modified:
@@ -247,10 +301,6 @@ def _rollback_state_db(
             if cols:
                 assigns = ", ".join(f'"{c}" = ?' for c in cols)
                 conn.execute(f'UPDATE threads SET {assigns} WHERE id = ?', [before_row[c] for c in cols] + [before_row["id"]])
-            for r_info in urec.get("updated_rollouts", []):
-                dst_rp = assert_path_within_roots(Path(r_info["path"]), allowed_roots)
-                src_bk = _validated_backup_file(bdir, r_info["backup_rel_path"])
-                write_bytes_atomic(dst_rp, src_bk.read_bytes())
 
         # 2. Delete inserted misc relational rows belonging to removed threads
         for tbl, rows in state_meta.get("inserted_misc_rows", {}).items():
@@ -419,6 +469,17 @@ def _rollback_aux_sqlite(
                     if tid.lower() not in preserved_tids:
                         conn.execute("DELETE FROM thread_goals WHERE lower(thread_id) = ?", (tid.lower(),))
 
+        for tbl, rows in meta.get("inserted_misc_rows", {}).items():
+            if tbl not in tables:
+                continue
+            for item in rows:
+                owner = str(item.get("thread_id", "")).lower()
+                if owner and (owner in preserved_tids or owner in preserved_sids):
+                    continue
+                pk_cols, pk_vals = item["pk_cols"], item["pk_vals"]
+                where = " AND ".join(f'"{c}" = ?' for c in pk_cols)
+                conn.execute(f'DELETE FROM "{tbl}" WHERE {where}', pk_vals)
+
         if (chk := conn.execute("PRAGMA integrity_check").fetchone()[0]) != "ok":
             conn.rollback()
             raise MigrationError(f"{db_kind} DB integrity check failed during rollback: {chk}", code="rollback_integrity_failed")
@@ -459,6 +520,21 @@ def _merge_journal_phase_lists(journal: dict[str, Any]) -> dict[str, Any]:
         elif p:
             sql_combined[kind] = p
 
+    # Backwards-compatibility: ensure fast-forward rollouts from state updated_threads are restored via file loop
+    for tid, urec in sql_combined.get("state", {}).get("updated_threads", {}).items():
+        for r_info in urec.get("updated_rollouts", []):
+            rpath = r_info.get("path")
+            if rpath and rpath not in files_by_path:
+                files_by_path[rpath] = {
+                    "path": rpath,
+                    "sha256_after": r_info.get("sha256_after"),
+                    "sha256_before": r_info.get("sha256_before"),
+                    "owner_thread_id": tid,
+                    "owner_project_id": None,
+                    "existed_before": True,
+                    "backup_rel_path": r_info.get("backup_rel_path"),
+                }
+
     return {
         "files": list(files_by_path.values()),
         "dirs": dirs_set,
@@ -466,6 +542,91 @@ def _merge_journal_phase_lists(journal: dict[str, Any]) -> dict[str, Any]:
         "catalog": catalog_meta,
         "sqlite": sql_combined,
     }
+
+
+def _rollback_jsonl_file_concurrent_safe(
+    jp: Path,
+    removable_counts: collections.Counter[str],
+    *,
+    existed_before: bool,
+) -> str:
+    """Remove only our appended JSONL lines while preserving any concurrent appends before/during replace."""
+    old_fh = jp.open("rb")
+    try:
+        raw_lines = old_fh.read().splitlines(keepends=True)
+        kept_rev: list[bytes] = []
+        changed = False
+        remaining = collections.Counter(removable_counts)
+        for raw in reversed(raw_lines):
+            s = raw.strip()
+            if s:
+                digest = hashlib.sha256(s).hexdigest()
+                if remaining[digest] > 0:
+                    remaining[digest] -= 1
+                    changed = True
+                    continue
+            kept_rev.append(raw)
+        if not changed:
+            return "unchanged"
+
+        kept_bytes = b"".join(reversed(kept_rev))
+        tail = old_fh.read()
+        if tail:
+            if kept_bytes and not kept_bytes.endswith(b"\n"):
+                kept_bytes += b"\n"
+            kept_bytes += tail
+
+        if not kept_bytes and not existed_before:
+            if os.name == "nt":
+                old_fh.close()
+                jp.unlink(missing_ok=True)
+                return "removed"
+            jp.unlink(missing_ok=True)
+            late_tail = old_fh.read()
+            old_fh.close()
+            if late_tail:
+                append_jsonl_lines(jp, late_tail.splitlines(keepends=True))
+                return "restored"
+            return "removed"
+
+        tmp = jp.with_name(f".{jp.name}.rb-{os.getpid()}")
+        try:
+            with tmp.open("wb") as tfh:
+                tfh.write(kept_bytes)
+                extra_tail = old_fh.read()
+                if extra_tail:
+                    if kept_bytes and not kept_bytes.endswith(b"\n"):
+                        tfh.write(b"\n")
+                    tfh.write(extra_tail)
+                tfh.flush()
+                try:
+                    os.fsync(tfh.fileno())
+                except OSError:
+                    pass
+            if os.name == "nt":
+                old_fh.close()
+                os.replace(tmp, jp)
+            else:
+                os.replace(tmp, jp)
+                try:
+                    dir_fd = os.open(str(jp.parent), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+                late_tail = old_fh.read()
+                old_fh.close()
+                if late_tail:
+                    append_jsonl_lines(jp, late_tail.splitlines(keepends=True))
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return "restored"
+    finally:
+        if not old_fh.closed:
+            old_fh.close()
 
 
 def _execute_rollback_locked(
@@ -506,31 +667,22 @@ def _execute_rollback_locked(
         jp = assert_path_within_roots(Path(jentry["path"]), allowed_roots)
         if not jp.is_file():
             continue
-        removable_shas = {
+        removable_counts = collections.Counter(
             ln["sha256"]
             for ln in jentry.get("lines", [])
             if not (ln.get("thread_id") and ln["thread_id"].lower() in preserved_tids)
-        }
-        if not removable_shas:
+        )
+        if not removable_counts:
             continue
-        kept: list[bytes] = []
-        changed = False
-        with jp.open("rb") as fh:
-            for raw in fh:
-                s = raw.strip()
-                if s and hashlib.sha256(s).hexdigest() in removable_shas:
-                    changed = True
-                    continue
-                kept.append(raw)
-        if changed:
-            if not kept and not jentry.get("existed_before", True):
-                jp.unlink()
-                removed_files += 1
-            else:
-                write_bytes_atomic(jp, b"".join(kept))
-                restored_files += 1
+        outcome = _rollback_jsonl_file_concurrent_safe(
+            jp, removable_counts, existed_before=bool(jentry.get("existed_before", True))
+        )
+        if outcome == "removed":
+            removed_files += 1
+        elif outcome == "restored":
+            restored_files += 1
 
-    # Surgically remove unmodified created files & restore unmodified replaced-empty files
+    # Surgically remove unmodified created files & restore unmodified replaced files
     for fentry in data["files"]:
         fp = assert_path_within_roots(Path(fentry["path"]), allowed_roots)
         owner_tid = str(fentry.get("owner_thread_id") or "").lower()
@@ -544,6 +696,8 @@ def _execute_rollback_locked(
         if not fp.is_file():
             continue
         cur_sha = sha256_file(fp)
+        if fentry.get("sha256_before") and cur_sha == fentry.get("sha256_before"):
+            continue
         if cur_sha != fentry.get("sha256_after"):
             preserved_files.append(str(fp))
             continue

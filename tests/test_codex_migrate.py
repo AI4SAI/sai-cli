@@ -1339,15 +1339,15 @@ def test_mid_write_interruption_direct_rollback_and_retry_rollback_zero_orphans(
     bundle = tmp_path / "bundle.zip"
     cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
 
-    real_write_index = imp_mod._write_jsonl_index_file
+    real_append_index = imp_mod._append_jsonl_index_file
 
-    def _boom_on_index(dst: Path, data: bytes) -> None:
+    def _boom_on_index(dst: Path, lines: Any) -> None:
         raise OSError("simulated interruption while writing session_index.jsonl")
 
     # 3A: Crash mid-index -> direct rollback leaves ZERO orphans
     home_a = tmp_path / "srv_a"
     srv_a = _seed_existing_target_server(home_a)
-    monkeypatch.setattr(imp_mod, "_write_jsonl_index_file", _boom_on_index)
+    monkeypatch.setattr(imp_mod, "_append_jsonl_index_file", _boom_on_index)
     with pytest.raises(cm.MigrationError) as exc_a:
         cm.import_codex(
             bundle_path=bundle, apply=True, target_codex_home=srv_a["target_codex"],
@@ -1379,7 +1379,7 @@ def test_mid_write_interruption_direct_rollback_and_retry_rollback_zero_orphans(
         )
 
     # Restore writer and retry without manually calling rollback first
-    monkeypatch.setattr(imp_mod, "_write_jsonl_index_file", real_write_index)
+    monkeypatch.setattr(imp_mod, "_append_jsonl_index_file", real_append_index)
     retried = cm.import_codex(
         bundle_path=bundle, apply=True, target_codex_home=srv_b["target_codex"],
         target_agents_skills_dir=home_b / ".agents" / "skills",
@@ -1663,5 +1663,323 @@ def test_powershell_entrypoint_ps51_and_windowsapps_stub_guards() -> None:
     assert "$ErrorActionPreference = 'Continue'" in ps1
     assert "@('migrate', 'codex') @runArgs" not in ps1
     assert "[switch]$UpdateExisting" in ps1
+
+
+# ---------------------------------------------------------------------------
+# Targeted synthetic timing/concurrency regressions for GPT v3 re-review
+# ---------------------------------------------------------------------------
+
+
+def test_crash_after_sqlite_commit_before_post_commit_zero_residuals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timing 1: crash right after thread_history COMMIT must leave zero residual threads/turns on rollback or retry->rollback."""
+    from sai_cli.codex_migrate import importer as imp_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    real_merge_hist = imp_mod._live_merge_thread_history_db
+
+    class _HardKillAfterCommit(BaseException):
+        """Simulates SIGKILL/power-loss 1ns after SQLite COMMIT (bypassing except Exception)."""
+
+    def _commit_then_hard_kill(**kwargs: Any):
+        real_merge_hist(**kwargs)
+        raise _HardKillAfterCommit("hard crash immediately after thread_history COMMIT")
+
+    def _assert_clean_initial_state(target_home: Path, server_tid: str, *, expect_empty_hist_db: bool) -> None:
+        codex_dir = target_home / ".codex"
+        sconn = sqlite3.connect(str(codex_dir / "state_5.sqlite"))
+        try:
+            assert sconn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert [r[0] for r in sconn.execute("SELECT id FROM threads")] == [server_tid]
+            assert sconn.execute("SELECT count(*) FROM projects").fetchone()[0] == 0
+            assert sconn.execute("SELECT count(*) FROM thread_spawn_edges").fetchone()[0] == 0
+        finally:
+            sconn.close()
+        hist_db = codex_dir / "thread_history_1.sqlite"
+        if expect_empty_hist_db:
+            assert hist_db.is_file()
+            hconn = sqlite3.connect(str(hist_db))
+            try:
+                assert hconn.execute("SELECT count(*) FROM thread_turns").fetchone()[0] == 0
+                assert hconn.execute("SELECT count(*) FROM thread_items").fetchone()[0] == 0
+                assert hconn.execute("SELECT count(*) FROM thread_history_projection_state").fetchone()[0] == 0
+            finally:
+                hconn.close()
+        else:
+            assert not hist_db.exists()
+        assert not (codex_dir / "memories_1.sqlite").exists()
+        assert not (codex_dir / "goals_1.sqlite").exists()
+        assert not (target_home / "research" / "projects" / "catalog.json").exists()
+        assert len(list((codex_dir / "sessions").rglob("*.jsonl"))) == 1
+
+    # 1A: Pre-existing empty thread_history_1.sqlite (1 thread, 0 turns), hard kill right after COMMIT -> direct rollback!
+    home_a = tmp_path / "srv_a"
+    srv_a = _seed_existing_target_server(home_a)
+    hconn_init = sqlite3.connect(str(srv_a["target_codex"] / "thread_history_1.sqlite"))
+    _create_thread_history_schema(hconn_init)
+    hconn_init.commit()
+    hconn_init.close()
+
+    monkeypatch.setattr(imp_mod, "_live_merge_thread_history_db", _commit_then_hard_kill)
+    with pytest.raises(_HardKillAfterCommit):
+        cm.import_codex(
+            bundle_path=bundle, apply=True, target_codex_home=srv_a["target_codex"],
+            target_agents_skills_dir=home_a / ".agents" / "skills",
+            project_root=home_a / "research" / "projects", provider="sai",
+        )
+
+    # Confirm COMMIT really happened (13 threads & 14 turns on disk) AND journal stayed in_progress with pre-commit PKs!
+    hconn_chk = sqlite3.connect(str(srv_a["target_codex"] / "thread_history_1.sqlite"))
+    assert hconn_chk.execute("SELECT count(*) FROM thread_turns").fetchone()[0] == 14
+    hconn_chk.close()
+    backups_a = list((srv_a["target_codex"] / "migration-backups").iterdir())
+    assert len(backups_a) == 1
+    j_a = json.loads((backups_a[0] / "journal.json").read_text(encoding="utf-8"))
+    assert j_a["status"] == "in_progress"
+    assert len(j_a["written_sqlite"]["thread_history"]["inserted_turns"]) == 14
+
+    rb_a = cm.rollback_migration(backups_a[0])
+    assert rb_a["ok"] is True
+    assert rb_a["rolled_back_threads"] == 12
+    assert rb_a["preserved_modified_threads"] == []
+    _assert_clean_initial_state(home_a, srv_a["server_tid"], expect_empty_hist_db=True)
+
+    # 1B: Hard kill right after thread_history COMMIT (no pre-existing hist DB) -> retry apply -> rollback retry!
+    home_b = tmp_path / "srv_b"
+    srv_b = _seed_existing_target_server(home_b)
+    with pytest.raises(_HardKillAfterCommit):
+        cm.import_codex(
+            bundle_path=bundle, apply=True, target_codex_home=srv_b["target_codex"],
+            target_agents_skills_dir=home_b / ".agents" / "skills",
+            project_root=home_b / "research" / "projects", provider="sai",
+        )
+
+    monkeypatch.setattr(imp_mod, "_live_merge_thread_history_db", real_merge_hist)
+    retried = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=srv_b["target_codex"],
+        target_agents_skills_dir=home_b / ".agents" / "skills",
+        project_root=home_b / "research" / "projects", provider="sai",
+    )
+    assert retried["ok"] is True
+    assert retried["recovered_incomplete_runs"] == 1
+    assert retried["database_results"]["state"]["threads"]["target_total"] == 13
+
+    rb_b = cm.rollback_migration(Path(retried["backup_dir"]))
+    assert rb_b["ok"] is True
+    assert rb_b["rolled_back_threads"] == 12
+    assert rb_b["preserved_modified_threads"] == []
+    _assert_clean_initial_state(home_b, srv_b["server_tid"], expect_empty_hist_db=False)
+
+
+def test_jsonl_index_concurrent_append_preserved_during_apply_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timing 2: concurrent appends to session_index.jsonl / history.jsonl during apply AND rollback must never be lost."""
+    from sai_cli.codex_migrate import importer as imp_mod
+    from sai_cli.codex_migrate import journal as jrnl_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    srv = _seed_existing_target_server(target_home)
+    target_codex = srv["target_codex"]
+    project_root = target_home / "research" / "projects"
+
+    # Seed existing session_index.jsonl & history.jsonl on target
+    sess_idx = target_codex / "session_index.jsonl"
+    hist_idx = target_codex / "history.jsonl"
+    sess_idx.write_text(
+        json.dumps({"id": srv["server_tid"], "thread_name": "Existing server session", "updated_at": "2026-12-01T00:00:01Z"}) + "\n",
+        encoding="utf-8",
+    )
+    hist_idx.write_text(
+        json.dumps({"session_id": srv["server_tid"], "ts": 1700000001, "text": "Existing server prompt"}) + "\n",
+        encoding="utf-8",
+    )
+
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # Simulate target Codex concurrently appending a new session AFTER _compute_jsonl_delta reads
+    # and BEFORE _append_jsonl_index_file writes!
+    concurrent_apply_tid = _mk_uuid(650)
+    real_append = imp_mod._append_jsonl_index_file
+    injected = {"sess": False, "hist": False}
+
+    def _concurrent_inject_then_append(dst_file: Path, append_lines: Any) -> None:
+        if dst_file.name == "session_index.jsonl" and not injected["sess"]:
+            injected["sess"] = True
+            with dst_file.open("ab") as fh:
+                fh.write((json.dumps({"id": concurrent_apply_tid, "thread_name": "Concurrent during apply", "updated_at": "2026-12-10T18:00:00Z"}) + "\n").encode("utf-8"))
+        elif dst_file.name == "history.jsonl" and not injected["hist"]:
+            injected["hist"] = True
+            with dst_file.open("ab") as fh:
+                fh.write((json.dumps({"session_id": concurrent_apply_tid, "ts": 1700018000, "text": "Concurrent history during apply"}) + "\n").encode("utf-8"))
+        real_append(dst_file, append_lines)
+
+    monkeypatch.setattr(imp_mod, "_append_jsonl_index_file", _concurrent_inject_then_append)
+
+    applied = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_home / ".agents" / "skills",
+        project_root=project_root, provider="sai",
+    )
+    assert applied["ok"] is True
+    assert injected == {"sess": True, "hist": True}
+
+    # Both pre-existing, concurrently appended, AND migrated records must be valid JSON lines!
+    sess_objs = [json.loads(line) for line in sess_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
+    hist_objs = [json.loads(line) for line in hist_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
+    sess_ids = {o["id"] for o in sess_objs}
+    hist_ids = {o["session_id"] for o in hist_objs}
+    assert {srv["server_tid"], concurrent_apply_tid, fx["t1_owner"]} <= sess_ids
+    assert {srv["server_tid"], concurrent_apply_tid, fx["t1_owner"]} <= hist_ids
+
+    # Also simulate a concurrent append to session_index.jsonl DURING rollback right before os.replace!
+    concurrent_rb_tid = _mk_uuid(651)
+    real_os_replace = jrnl_mod.os.replace
+    rb_injected = {"done": False}
+
+    def _inject_during_rollback_replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == "session_index.jsonl" and not rb_injected["done"]:
+            rb_injected["done"] = True
+            with Path(dst).open("ab") as fh:
+                fh.write((json.dumps({"id": concurrent_rb_tid, "thread_name": "Concurrent during rollback", "updated_at": "2026-12-10T19:00:00Z"}) + "\n").encode("utf-8"))
+        real_os_replace(src, dst)
+
+    monkeypatch.setattr(jrnl_mod.os, "replace", _inject_during_rollback_replace)
+
+    rb = cm.rollback_migration(Path(applied["backup_dir"]))
+    assert rb["ok"] is True
+    assert rb_injected["done"] is True
+
+    sess_after_rb = [json.loads(line) for line in sess_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
+    hist_after_rb = [json.loads(line) for line in hist_idx.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert {o["id"] for o in sess_after_rb} == {srv["server_tid"], concurrent_apply_tid, concurrent_rb_tid}
+    assert {o["session_id"] for o in hist_after_rb} == {srv["server_tid"], concurrent_apply_tid}
+
+
+def test_update_existing_preserves_target_modified_title_and_reports_conflict(tmp_path: Path) -> None:
+    """Timing 3: --update-existing fast-forward must never silently overwrite a target-renamed title."""
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    target_home = tmp_path / "server_home"
+    target_codex = target_home / ".codex"
+    target_agents = target_home / ".agents" / "skills"
+    project_root = target_home / "research" / "projects"
+
+    bundle_v1 = tmp_path / "v1.zip"
+    cm.export_codex(output_path=bundle_v1, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+    imp1 = cm.import_codex(
+        bundle_path=bundle_v1, apply=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert imp1["ok"] is True
+
+    # On TARGET ONLY: user renames t1_owner's title (leaving updated_at & rollout untouched!).
+    t1_tid = fx["t1_owner"]
+    spatial_tid = fx["proj_thread_ids"]["SpatialRNA"]
+    tconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    tconn.execute("UPDATE threads SET title = 'Server Custom POI_ISO Title' WHERE id = ?", (t1_tid,))
+    tconn.commit()
+    tconn.close()
+
+    # On SOURCE: user adds a new turn to BOTH t1_owner (keeping old title!) AND untouched SpatialRNA (with new source title)
+    src_seg2 = next((fx["codex_home"] / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
+    old_t1_sz = src_seg2.stat().st_size
+    new_t1_line = (
+        json.dumps(
+            {
+                "timestamp": "2026-12-02T09:00:00Z", "ordinal": 8, "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Source turn after target rename"}]},
+            },
+            separators=(",", ":"),
+        ) + "\n"
+    ).encode("utf-8")
+    with src_seg2.open("ab") as fh:
+        fh.write(new_t1_line)
+    new_t1_sz = src_seg2.stat().st_size
+
+    src_sp = next((fx["codex_home"] / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+    old_sp_sz = src_sp.stat().st_size
+    new_sp_line = (
+        json.dumps(
+            {
+                "timestamp": "2026-12-02T09:10:00Z", "ordinal": 2, "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "New SpatialRNA turn from laptop"}]},
+            },
+            separators=(",", ":"),
+        ) + "\n"
+    ).encode("utf-8")
+    with src_sp.open("ab") as fh:
+        fh.write(new_sp_line)
+    new_sp_sz = src_sp.stat().st_size
+
+    sconn = sqlite3.connect(str(fx["codex_home"] / "state_5.sqlite"))
+    sconn.execute("UPDATE threads SET updated_at = 700, tokens_used = 500 WHERE id = ?", (t1_tid,))
+    sconn.execute("UPDATE threads SET updated_at = 710, tokens_used = 250, title = 'Laptop Updated SpatialRNA Title' WHERE id = ?", (spatial_tid,))
+    sconn.commit()
+    sconn.close()
+
+    hconn = sqlite3.connect(str(fx["codex_home"] / "thread_history_1.sqlite"))
+    hconn.execute("INSERT INTO thread_turns VALUES (?, 'turn-3', 8, 'completed', ?, 8, ?)", (fx["t1_seg2"], old_t1_sz, new_t1_sz))
+    hconn.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset = ?, next_rollout_ordinal = 9 WHERE thread_id = ?", (new_t1_sz, fx["t1_seg2"]))
+    hconn.execute("INSERT INTO thread_turns VALUES (?, 't1', 2, 'completed', ?, 2, ?)", (spatial_tid, old_sp_sz, new_sp_sz))
+    hconn.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset = ?, next_rollout_ordinal = 3 WHERE thread_id = ?", (new_sp_sz, spatial_tid))
+    hconn.commit()
+    hconn.close()
+
+    bundle_v2 = tmp_path / "v2.zip"
+    cm.export_codex(output_path=bundle_v2, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # Run --update-existing: MUST report conflict on t1_owner & preserve 'Server Custom POI_ISO Title',
+    # while cleanly fast-forwarding untouched SpatialRNA (including its new source title)!
+    re_ff = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert re_ff["ok"] is True
+    assert re_ff["has_conflicts"] is True
+    assert re_ff["threads_updated"] == [spatial_tid]
+    assert len(re_ff["thread_conflicts"]) == 1
+    c_t1 = re_ff["thread_conflicts"][0]
+    assert c_t1["thread_id"] == t1_tid
+    assert c_t1["can_fast_forward"] is False
+    assert "target_title_modified" in c_t1["reasons"]
+    assert "source_has_new_turns" in c_t1["reasons"]
+
+    tconn = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        assert tconn.execute("SELECT title FROM threads WHERE id = ?", (t1_tid,)).fetchone()[0] == "Server Custom POI_ISO Title"
+        assert tconn.execute("SELECT title FROM threads WHERE id = ?", (spatial_tid,)).fetchone()[0] == "Laptop Updated SpatialRNA Title"
+    finally:
+        tconn.close()
+    assert "New SpatialRNA turn from laptop" in next((target_codex / "sessions").rglob(f"*{spatial_tid}.jsonl")).read_text(encoding="utf-8")
+    assert "Source turn after target rename" not in next((target_codex / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl")).read_text(encoding="utf-8")
+
+    ver = cm.verify_codex(target_codex_home=target_codex, target_agents_skills_dir=target_agents, project_root=project_root)
+    assert ver["ok"] is True, ver["issues"]
+
+    # Even if migration-backups/ were absent (no journal baseline), --update-existing MUST STILL refuse to clobber target title!
+    import shutil
+
+    shutil.rmtree(target_codex / "migration-backups")
+    re_no_base = cm.import_codex(
+        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
+        target_agents_skills_dir=target_agents, project_root=project_root, provider="sai",
+    )
+    assert re_no_base["has_conflicts"] is True
+    assert len(re_no_base["thread_conflicts"]) == 1
+    assert re_no_base["thread_conflicts"][0]["thread_id"] == t1_tid
+    assert re_no_base["thread_conflicts"][0]["can_fast_forward"] is False
+    assert "target_title_differs" in re_no_base["thread_conflicts"][0]["reasons"]
+    tconn2 = sqlite3.connect(str(target_codex / "state_5.sqlite"))
+    try:
+        assert tconn2.execute("SELECT title FROM threads WHERE id = ?", (t1_tid,)).fetchone()[0] == "Server Custom POI_ISO Title"
+    finally:
+        tconn2.close()
+
 
 
