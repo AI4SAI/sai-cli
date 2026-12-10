@@ -485,6 +485,10 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
     _add_format_argument(logout_parser)
     _operation(logout_parser, source="identity", effect="session_write", site=False, site_option=True,
                notes=("Clears local credentials and attempts server revocation; inspect the revoked result, especially after a network failure.",))
+
+    from .migrate_cli import register_migrate_command
+    register_migrate_command(commands, _operation, _add_format_argument)
+
     from .discovery import configure_help
     configure_help(parser)
     return parser
@@ -865,6 +869,9 @@ def main(
             result = bundled_skill()
             output.write(render_json(result) if output_format == "json" else result["content"])
             return 0
+        if args.command == "migrate":
+            from .migrate_cli import handle_migrate_command
+            return handle_migrate_command(args, output=output, errors=errors)
         if args.command == "configure":
             from .setup import configure, render_configured
             from .discovery import authorization_scopes

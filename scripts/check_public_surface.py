@@ -23,6 +23,7 @@ TEXT_SUFFIXES = {
     ".json",
     ".lua",
     ".md",
+    ".ps1",
     ".py",
     ".sh",
     ".tcl",
