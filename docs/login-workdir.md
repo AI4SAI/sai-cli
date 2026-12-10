@@ -37,6 +37,28 @@ explicit initial directory retain their current location. Native failures or an
 inaccessible target leave the current directory intact and display one bounded
 diagnostic. `$HOME` is never changed.
 
+## Interactive shell prompt preview
+
+In interactive non-root shells, the fragment also installs an idempotent
+`PROMPT_COMMAND` hook that prefixes `PS1` with the expected submission charging
+account for the current physical directory:
+
+- `[acct:<account>] ` when `<account>` is inferred from `/home/<user>`,
+  `/org/<org>/...`, or `/org/<org>/proj-<project>/...`;
+- `[acct:<default> (default)] ` in an unrecognized directory when
+  `_SAI_LOGIN_ACCOUNT` holds a resolved native default account;
+- `[acct:unresolved] ` in an unrecognized directory when no native default
+  account was resolved.
+
+The prompt badge is a preview only. It preserves existing string or array
+`PROMPT_COMMAND` entries, user `shopt` settings (including `nocasematch` and
+`nopromptvars`) and the previous command's exit status, leaves
+noninteractive shells and script output untouched, never exports `SBATCH_ACCOUNT`
+or mutates `_SAI_LOGIN_ACCOUNT`, and caches `$PWD` so repainting an unchanged
+prompt or changing directories makes no scheduler or network round trip. An
+explicit `-A`/`--account` or `--chdir` on a submission command still takes
+precedence in `job_submit.lua`.
+
 ## Release boundary
 
 Stage a versioned candidate in an existing shared site-runtime tree, verify it
