@@ -232,6 +232,7 @@ def render_resource_catalog(result: ResourceCatalog) -> str:
 
 
 def render_storage_quota_summary(result: StorageQuotaSummary, *, site_label: str | None = None) -> str:
+    from .quota_warnings import evaluate_central_quota_summary, render_warning_line
     values = result.values
     lines = [
         f"Workspace: {_display(values['workspace_key'])}  Site: {display_site_name(site_label, values['site_id'])}",
@@ -242,12 +243,15 @@ def render_storage_quota_summary(result: StorageQuotaSummary, *, site_label: str
         f"Observed soft/hard TiB: {_display(values['observed_soft_limit_tib'])}/{_display(values['observed_hard_limit_tib'])}",
         f"Used inodes: {_display(values['used_inodes'])}  Inode soft/hard: {_display(values['inode_soft_limit'])}/{_display(values['inode_hard_limit'])}",
         f"Observed at: {_display(values['observed_at'])}  Quota updated: {_display(values['quota_updated_at'])}",
-        "Stored observation; check its time. No live filesystem query or final charge.",
     ]
+    for warning in evaluate_central_quota_summary(values):
+        lines.append(render_warning_line(warning))
+    lines.append("Stored observation; check its time. No live filesystem query or final charge.")
     return "\n".join(lines) + "\n"
 
 
 def render_native_quota(result: NativeQuotaResult, *, site_label: str | None = None) -> str:
+    from .quota_warnings import evaluate_native_quota_item, render_warning_line
     values = result.values
     lines = [
         f"Workspace: {_display(values['workspace_key'])}  Site: {display_site_name(site_label, values['site_id'])}",
@@ -262,6 +266,10 @@ def render_native_quota(result: NativeQuotaResult, *, site_label: str | None = N
             f"Used bytes: {row['used_bytes']}  Soft/hard bytes: {row['block_soft_bytes']}/{row['block_hard_bytes']}",
             f"Used inodes: {row['used_inodes']}  Soft/hard inodes: {row['inode_soft']}/{row['inode_hard']}",
         ])
+        for warning in evaluate_native_quota_item(
+            row, source=values["source"], size_formatter=lambda v: f"{v} B"
+        ):
+            lines.append(render_warning_line(warning))
     return "\n".join(lines) + "\n"
 
 

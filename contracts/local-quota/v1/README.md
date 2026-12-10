@@ -47,7 +47,10 @@ zero usage means zero. Bracketed/inaccurate, negative, scaled or malformed
 counters are rejected. Native usage markers are retained separately.
 
 Block/inode grace records preserve raw text and distinguish inactive, remaining,
-expired and notify, with remaining seconds where present. These observations
+expired and notify, with remaining seconds where present. Human quota views emit
+a warning when byte or inode usage reaches 80% of an applicable soft or hard
+limit, identifying the affected dimension, usage/limit, source and observation
+time while keeping JSON envelopes unchanged. These observations
 describe configured native limits; they do not prove hard enforcement, physical
 free disk space, business budgets or the caller's ability to write.
 
