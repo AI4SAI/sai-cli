@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import copy
 import hashlib
 import json
 import os
@@ -19,14 +20,24 @@ from .common import (
     acquire_migration_lock,
     assert_path_within_roots,
     assert_safe_rel_path,
+    classify_sqlite_db,
     is_link_or_reparse,
     normalize_match_path,
     sha256_file,
+    snapshot_sqlite,
     table_columns,
     table_names,
     utc_now_iso,
     write_bytes_atomic,
     write_json_atomic,
+)
+
+_OFFLINE_BOUNDARY_NOTICE = (
+    "Native Codex does not provide a single whole-CODEX_HOME cross-process exclusive lock covering "
+    "SQLite DBs, rollout transcripts, and JSONL indexes. Default in-place rollback is an offline "
+    "recovery operation (stop all Codex processes first); active-writer detection is a best-effort "
+    "safety guard rather than a shared mutual-exclusion lock. Use --restore-to <isolated_dir> "
+    "whenever target CODEX_HOME cannot be guaranteed offline."
 )
 
 
@@ -736,7 +747,8 @@ def _rollback_jsonl_file_same_inode(
     removable_counts: collections.Counter[str],
     *,
     existed_before: bool,
-    codex_home: Path,
+    codex_home: Path | None = None,
+    verify_quiescence: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Rewrite a quiescent JSONL index in-place on the SAME inode (never os.replace)."""
     fh = jp.open("r+b")
@@ -760,10 +772,10 @@ def _rollback_jsonl_file_same_inode(
         if not changed:
             return "unchanged", []
 
-        # Re-verify quiescence and exact file size immediately before in-place truncate/unlink.
-        late_writers, late_verified = _check_target_quiescence(codex_home, [jp], ignore_self_fds={my_fd})
-        if late_writers or not late_verified or os.fstat(my_fd).st_size != orig_size:
-            return "deferred", late_writers
+        if verify_quiescence and codex_home is not None:
+            late_writers, late_verified = _check_target_quiescence(codex_home, [jp], ignore_self_fds={my_fd})
+            if late_writers or not late_verified or os.fstat(my_fd).st_size != orig_size:
+                return "deferred", late_writers
 
         kept_bytes = b"".join(reversed(kept_rev))
         if not kept_bytes and not existed_before:
@@ -794,10 +806,20 @@ def _build_deferred_rollback_result(
     active_writers: list[dict[str, Any]],
     reason: str,
     preserve_status: bool = False,
+    rolled_back_threads: int = 0,
+    restored_files: int = 0,
+    removed_files: int = 0,
+    preserved_tids: set[str] | None = None,
+    post_migration_threads: list[str] | None = None,
+    preserved_files: list[str] | None = None,
+    preserved_projects: set[str] | None = None,
+    partial_db_rollback_committed: bool = False,
+    extra_deferred_jsonl: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Record unified rollback deferral without mutating any DB row, rollout, or JSONL index."""
+    """Record unified rollback deferral and halt all remaining destructive operations."""
     jsonl_paths = {str(Path(j["path"]).resolve()) for j in data["jsonl_appends"] if j.get("path")}
-    deferred_jsonl: list[dict[str, Any]] = []
+    deferred_jsonl: list[dict[str, Any]] = list(extra_deferred_jsonl or [])
+    seen_jsonl = {item["path"] for item in deferred_jsonl}
     by_jsonl: dict[str, list[int]] = collections.defaultdict(list)
     for w in active_writers:
         try:
@@ -807,7 +829,8 @@ def _build_deferred_rollback_result(
         if w_res in jsonl_paths:
             by_jsonl[w_res].append(w["pid"])
     for jp_str, pids in sorted(by_jsonl.items()):
-        deferred_jsonl.append({"path": jp_str, "reason": reason, "writer_pids": sorted(set(pids))})
+        if jp_str not in seen_jsonl:
+            deferred_jsonl.append({"path": jp_str, "reason": reason, "writer_pids": sorted(set(pids))})
 
     if not preserve_status:
         if journal.get("status") != "deferred_target_active":
@@ -816,6 +839,7 @@ def _build_deferred_rollback_result(
         journal["deferred_reason"] = reason
         journal["active_writers"] = active_writers
         journal["deferred_jsonl_rollbacks"] = deferred_jsonl
+        journal["partial_db_rollback_committed"] = partial_db_rollback_committed
         journal["updated_at"] = utc_now_iso()
         write_json_atomic(journal_path, journal)
 
@@ -823,16 +847,21 @@ def _build_deferred_rollback_result(
         "ok": False,
         "complete": False,
         "status": "deferred_target_active",
+        "recovery_mode": "offline_in_place",
+        "live_target_modified": partial_db_rollback_committed or restored_files > 0 or removed_files > 0,
+        "partial_db_rollback_committed": partial_db_rollback_committed,
+        "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
+        "recommended_safe_alternative": f"sai migrate codex rollback {bdir} --restore-to <isolated_dir>",
         "action": "rollback",
         "backup_dir": str(bdir),
-        "rolled_back_threads": 0,
-        "restored_files": 0,
-        "removed_files": 0,
+        "rolled_back_threads": rolled_back_threads,
+        "restored_files": restored_files,
+        "removed_files": removed_files,
         "removed_dirs": 0,
-        "preserved_modified_threads": [],
-        "preserved_post_migration_threads": [],
-        "preserved_modified_files": [],
-        "preserved_projects": [],
+        "preserved_modified_threads": sorted(preserved_tids or set()),
+        "preserved_post_migration_threads": sorted(post_migration_threads or []),
+        "preserved_modified_files": sorted(preserved_files or []),
+        "preserved_projects": sorted(preserved_projects or set()),
         "deferred_reason": reason,
         "active_writers": active_writers,
         "deferred_jsonl_rollbacks": deferred_jsonl,
@@ -1011,9 +1040,9 @@ def _execute_rollback_locked(
     restored_files = 0
     preserved_files: list[str] = []
 
-    # 8. Surgically clean quiescent JSONL indexes in-place on the SAME inode (never os.replace!)
-    late_jsonl_writers: list[dict[str, Any]] = []
-    deferred_jsonl_paths: list[dict[str, Any]] = []
+    # 8. Surgically clean quiescent JSONL indexes in-place on the SAME inode (never os.replace!).
+    # CRITICAL: If any late writer is detected during JSONL cleanup, IMMEDIATELY HALT before Step 9
+    # so zero rollout files or assets are ever unlinked after deferral is triggered!
     for jentry in data["jsonl_appends"]:
         jp = assert_path_within_roots(Path(jentry["path"]), allowed_roots)
         if not jp.is_file():
@@ -1030,22 +1059,61 @@ def _execute_rollback_locked(
             removable_counts,
             existed_before=bool(jentry.get("existed_before", True)),
             codex_home=codex_home,
+            verify_quiescence=True,
         )
         if outcome == "removed":
             removed_files += 1
         elif outcome == "restored":
             restored_files += 1
         elif outcome == "deferred":
-            late_jsonl_writers.extend(writers_found)
-            deferred_jsonl_paths.append(
-                {
-                    "path": str(jp),
-                    "reason": "active_writer_open" if writers_found else "concurrent_writes_in_progress",
-                    "writer_pids": sorted({w["pid"] for w in writers_found}),
-                }
+            reason = "active_writer_open" if writers_found else "concurrent_writes_in_progress"
+            return _build_deferred_rollback_result(
+                bdir=bdir,
+                journal_path=journal_path,
+                journal=journal,
+                data=data,
+                active_writers=writers_found,
+                reason=reason,
+                preserve_status=preserve_status_on_defer,
+                rolled_back_threads=removed_threads,
+                restored_files=restored_files,
+                removed_files=removed_files,
+                preserved_tids=preserved_tids,
+                post_migration_threads=post_migration_threads,
+                preserved_files=preserved_files,
+                preserved_projects=preserved_projects,
+                partial_db_rollback_committed=True,
+                extra_deferred_jsonl=[
+                    {
+                        "path": str(jp),
+                        "reason": reason,
+                        "writer_pids": sorted({w["pid"] for w in writers_found}),
+                    }
+                ],
             )
 
-    # 9. Surgically remove unmodified created files & restore unmodified replaced files
+    # 9. Re-verify quiescence immediately before any destructive file deletion; abort cleanly if active!
+    active_pre_files, verified_pre_files = _check_target_quiescence(codex_home, tracked_paths)
+    if active_pre_files or not verified_pre_files:
+        return _build_deferred_rollback_result(
+            bdir=bdir,
+            journal_path=journal_path,
+            journal=journal,
+            data=data,
+            active_writers=active_pre_files,
+            reason="active_writer_open" if active_pre_files else "quiescence_unverifiable",
+            preserve_status=preserve_status_on_defer,
+            rolled_back_threads=removed_threads,
+            restored_files=restored_files,
+            removed_files=removed_files,
+            preserved_tids=preserved_tids,
+            post_migration_threads=post_migration_threads,
+            preserved_files=preserved_files,
+            preserved_projects=preserved_projects,
+            partial_db_rollback_committed=True,
+        )
+
+    # Surgically remove unmodified created files & restore unmodified replaced files
     for fentry in data["files"]:
         fp = assert_path_within_roots(Path(fentry["path"]), allowed_roots)
         owner_tid = str(fentry.get("owner_thread_id") or "").lower()
@@ -1108,20 +1176,23 @@ def _execute_rollback_locked(
             except OSError:
                 pass
 
-    effective_status = "deferred_target_active" if deferred_jsonl_paths else final_status
-    journal["status"] = effective_status
-    if not deferred_jsonl_paths:
-        journal.pop("deferred_from_status", None)
-    journal["deferred_reason"] = "active_writer_open" if deferred_jsonl_paths else None
-    journal["active_writers"] = late_jsonl_writers
-    journal["deferred_jsonl_rollbacks"] = deferred_jsonl_paths
+    journal["status"] = final_status
+    journal.pop("deferred_from_status", None)
+    journal["deferred_reason"] = None
+    journal["active_writers"] = []
+    journal["deferred_jsonl_rollbacks"] = []
+    journal["partial_db_rollback_committed"] = False
     journal["updated_at"] = utc_now_iso()
     write_json_atomic(journal_path, journal)
 
     return {
-        "ok": len(deferred_jsonl_paths) == 0,
-        "complete": len(deferred_jsonl_paths) == 0,
-        "status": effective_status,
+        "ok": True,
+        "complete": True,
+        "status": final_status,
+        "recovery_mode": "offline_in_place",
+        "live_target_modified": True,
+        "partial_db_rollback_committed": False,
+        "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
         "action": "rollback",
         "backup_dir": str(bdir),
         "rolled_back_threads": removed_threads,
@@ -1132,14 +1203,409 @@ def _execute_rollback_locked(
         "preserved_post_migration_threads": sorted(post_migration_threads),
         "preserved_modified_files": sorted(preserved_files),
         "preserved_projects": sorted(preserved_projects),
-        "deferred_reason": "active_writer_open" if deferred_jsonl_paths else None,
-        "active_writers": late_jsonl_writers,
-        "deferred_jsonl_rollbacks": deferred_jsonl_paths,
+        "deferred_reason": None,
+        "active_writers": [],
+        "deferred_jsonl_rollbacks": [],
     }
 
 
-def rollback_migration(backup_dir: Path) -> dict[str, Any]:
-    """Safely roll back one migration without destroying post-migration user work."""
+def _validate_isolated_restore_root(restore_to: Path, live_roots: list[Path]) -> Path:
+    expanded = restore_to.expanduser()
+    if os.path.lexists(expanded) and is_link_or_reparse(expanded):
+        raise MigrationError(f"Refusing symlink/junction --restore-to path: {restore_to}", code="unsafe_restore_target")
+    resolved = expanded.resolve()
+    for lr in live_roots:
+        lr_res = lr.expanduser().resolve()
+        if resolved == lr_res or resolved.is_relative_to(lr_res) or lr_res.is_relative_to(resolved):
+            raise MigrationError(
+                f"--restore-to target ({resolved}) must be isolated from live migration root ({lr_res})",
+                code="unsafe_restore_target",
+            )
+    if resolved.exists():
+        if not resolved.is_dir():
+            raise MigrationError(f"--restore-to path is not a directory: {resolved}", code="restore_target_not_empty")
+        if any(resolved.iterdir()):
+            raise MigrationError(f"--restore-to directory must be empty: {resolved}", code="restore_target_not_empty")
+    return resolved
+
+
+def _copy_dir_readonly(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    skip_top_names: set[str] | None = None,
+    snapshot_dbs: bool = False,
+) -> int:
+    """Strictly read-only copy of src_root into dst_root (using SQLite online backup() for DBs)."""
+    skip_names = skip_top_names or set()
+    copied_bytes = 0
+    dst_root.mkdir(parents=True, exist_ok=True)
+    if not src_root.is_dir():
+        return 0
+    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(src_root)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if rel_dir == Path(".") and dname in skip_names:
+                continue
+            cand = cur / dname
+            if is_link_or_reparse(cand):
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if rel_dir == Path(".") and fname in skip_names:
+                continue
+            if fname.endswith(("-wal", "-shm", "-journal")):
+                continue
+            src_f = cur / fname
+            if is_link_or_reparse(src_f) or not src_f.is_file():
+                continue
+            dst_f = dst_root / rel_dir / fname
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            if snapshot_dbs and (fname.lower().endswith(".sqlite") or classify_sqlite_db(fname)):
+                snapshot_sqlite(src_f, dst_f, readonly_source=True)
+                copied_bytes += dst_f.stat().st_size
+            else:
+                payload = src_f.read_bytes()
+                dst_f.write_bytes(payload)
+                copied_bytes += len(payload)
+    return copied_bytes
+
+
+def _rollback_to_isolated_copy(
+    *,
+    bdir: Path,
+    journal: dict[str, Any],
+    allowed_roots: list[Path],
+    restore_to: Path,
+) -> dict[str, Any]:
+    """Build a verified rolled-back copy inside restore_to with strictly ZERO mutations to live CODEX_HOME."""
+    live_codex = Path(journal["target_codex_home"]).expanduser().resolve()
+    live_agents = (
+        Path(journal["target_agents_skills_dir"]).expanduser().resolve()
+        if isinstance(journal.get("target_agents_skills_dir"), str) and journal.get("target_agents_skills_dir")
+        else None
+    )
+    live_proj = (
+        Path(journal["project_root"]).expanduser().resolve()
+        if isinstance(journal.get("project_root"), str) and journal.get("project_root")
+        else None
+    )
+
+    all_live_roots = [live_codex, *allowed_roots]
+    if live_agents is not None:
+        all_live_roots.append(live_agents)
+    if live_proj is not None:
+        all_live_roots.append(live_proj)
+    restore_root = _validate_isolated_restore_root(restore_to, all_live_roots)
+
+    data = _merge_journal_phase_lists(journal)
+    iso_codex = restore_root / "codex"
+    iso_agents = restore_root / "agents_skills"
+    iso_proj = restore_root / "projects"
+
+    root_pairs: list[tuple[Path, Path]] = [(live_codex, iso_codex)]
+    if live_agents is not None and live_agents != live_codex:
+        root_pairs.append((live_agents, iso_agents))
+    if live_proj is not None and live_proj not in {live_codex, live_agents}:
+        root_pairs.append((live_proj, iso_proj))
+    extra_idx = 0
+    for ar in allowed_roots:
+        ar_res = ar.expanduser().resolve()
+        if any(ar_res == lr or ar_res.is_relative_to(lr) for lr, _ in root_pairs):
+            continue
+        root_pairs.append((ar_res, restore_root / f"extra_{extra_idx}"))
+        extra_idx += 1
+    root_pairs.sort(key=lambda pair: len(pair[0].parts), reverse=True)
+
+    iso_allowed = [restore_root]
+
+    def _map_to_iso(raw_path: str | None, *, allow_unmapped: bool = False) -> str | None:
+        if not raw_path:
+            return None
+        p = Path(raw_path).expanduser().resolve()
+        for lr, ir in root_pairs:
+            if p == lr or p.is_relative_to(lr):
+                mapped = ir / p.relative_to(lr)
+                assert_path_within_roots(mapped, iso_allowed)
+                return str(mapped)
+        if allow_unmapped:
+            return None
+        raise MigrationError(f"Cannot map path outside authorized live roots: {raw_path}", code="unsafe_path")
+
+    # 1. Strictly read-only snapshot of live CODEX_HOME (SQLite online backup() + file copy; zero live writes!)
+    restore_root.mkdir(parents=True, exist_ok=True)
+    copied_bytes = _copy_dir_readonly(
+        live_codex,
+        iso_codex,
+        skip_top_names={"migration-backups", ".sai-migrate.lock"},
+        snapshot_dbs=True,
+    )
+
+    # Copy live agents_skills if referenced
+    agents_copied = False
+    if live_agents is not None and live_agents.is_dir():
+        needs_agents = any(
+            Path(f["path"]).expanduser().resolve().is_relative_to(live_agents)
+            for f in data["files"]
+            if f.get("path")
+        )
+        if needs_agents:
+            copied_bytes += _copy_dir_readonly(live_agents, iso_agents, snapshot_dbs=False)
+            agents_copied = True
+
+    # For project_root and any extra roots, copy ONLY journal-tracked files (never TB-scale user datasets!)
+    proj_copied = False
+    non_codex_files: list[Path] = []
+    for fentry in data["files"]:
+        if fentry.get("path"):
+            non_codex_files.append(Path(fentry["path"]).expanduser().resolve())
+    if data["catalog"] and data["catalog"].get("path"):
+        non_codex_files.append(Path(data["catalog"]["path"]).expanduser().resolve())
+    for src_f in non_codex_files:
+        if src_f.is_relative_to(live_codex) or (live_agents is not None and src_f.is_relative_to(live_agents)):
+            continue
+        if not src_f.is_file() or is_link_or_reparse(src_f):
+            continue
+        mapped_str = _map_to_iso(str(src_f))
+        if mapped_str:
+            dst_f = Path(mapped_str)
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            payload = src_f.read_bytes()
+            dst_f.write_bytes(payload)
+            copied_bytes += len(payload)
+            if live_proj is not None and src_f.is_relative_to(live_proj):
+                proj_copied = True
+
+    # 2. Build remapped in-memory journal view targeting ONLY paths inside restore_root
+    iso_data = copy.deepcopy(data)
+    for kind, meta in iso_data["sqlite"].items():
+        if meta.get("db_path"):
+            meta["db_path"] = _map_to_iso(meta["db_path"])
+        if kind == "state":
+            for rec in meta.get("inserted_threads", {}).values():
+                for rf in rec.get("rollout_files", []):
+                    if rf.get("path"):
+                        rf["path"] = _map_to_iso(rf["path"])
+            for urec in meta.get("updated_threads", {}).values():
+                for rf in urec.get("updated_rollouts", []):
+                    if rf.get("path"):
+                        rf["path"] = _map_to_iso(rf["path"])
+    for jentry in iso_data["jsonl_appends"]:
+        if jentry.get("path"):
+            jentry["path"] = _map_to_iso(jentry["path"])
+    for fentry in iso_data["files"]:
+        if fentry.get("path"):
+            fentry["path"] = _map_to_iso(fentry["path"])
+    if iso_data["catalog"] and iso_data["catalog"].get("path"):
+        iso_data["catalog"]["path"] = _map_to_iso(iso_data["catalog"]["path"])
+    iso_dirs: list[str] = []
+    for d in iso_data["dirs"]:
+        mapped_d = _map_to_iso(d, allow_unmapped=True)
+        if mapped_d and Path(mapped_d) not in {restore_root, iso_codex, iso_agents, iso_proj}:
+            iso_dirs.append(mapped_d)
+    iso_data["dirs"] = iso_dirs
+
+    # 3. Execute surgical drift-safe rollback strictly inside restore_root (allowed_roots = [restore_root])
+    state_meta = iso_data["sqlite"].get("state", {})
+    hist_meta = iso_data["sqlite"].get("thread_history", {})
+    db_conns: dict[str, tuple[sqlite3.Connection, Path, dict[str, Any]]] = {}
+    try:
+        for kind in ("state", "thread_history", "memories", "goals"):
+            meta = iso_data["sqlite"].get(kind)
+            db_raw = meta.get("db_path") if meta else None
+            if not db_raw or not Path(db_raw).is_file():
+                continue
+            db_path = assert_path_within_roots(Path(db_raw), iso_allowed)
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            if kind == "state":
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            db_conns[kind] = (conn, db_path, meta)
+
+        state_conn = db_conns["state"][0] if "state" in db_conns else None
+        hist_conn = db_conns["thread_history"][0] if "thread_history" in db_conns else None
+        preserved_tids, preserved_sids, threads_to_remove, post_migration_threads = (
+            _detect_preserved_threads_locked(
+                state_conn=state_conn,
+                hist_conn=hist_conn,
+                state_meta=state_meta,
+                hist_meta=hist_meta,
+                allowed_roots=iso_allowed,
+            )
+        )
+
+        removed_threads = 0
+        preserved_projects: set[str] = set()
+        if state_conn is not None:
+            removed_threads, preserved_projects = _stage_rollback_state_db_locked(
+                conn=state_conn,
+                state_meta=state_meta,
+                preserved_tids=preserved_tids,
+                threads_to_remove=threads_to_remove,
+            )
+        for kind in ("thread_history", "memories", "goals"):
+            if kind in db_conns:
+                _stage_rollback_aux_sqlite_locked(
+                    conn=db_conns[kind][0],
+                    db_kind=kind,
+                    meta=db_conns[kind][2],
+                    preserved_tids=preserved_tids,
+                    preserved_sids=preserved_sids,
+                )
+
+        empty_dbs_to_unlink: list[Path] = []
+        for _, (conn, db_path, meta) in db_conns.items():
+            conn.commit()
+            if (not meta.get("existed_before", True)) and _all_user_tables_empty(conn):
+                empty_dbs_to_unlink.append(db_path)
+    except Exception:
+        for c, _, _ in db_conns.values():
+            try:
+                c.rollback()
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        for c, _, _ in db_conns.values():
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+
+    removed_files = 0
+    for db_path in empty_dbs_to_unlink:
+        if _unlink_empty_sqlite(db_path, iso_allowed):
+            removed_files += 1
+    restored_files = 0
+    preserved_files: list[str] = []
+
+    for jentry in iso_data["jsonl_appends"]:
+        jp = assert_path_within_roots(Path(jentry["path"]), iso_allowed)
+        if not jp.is_file():
+            continue
+        removable_counts = collections.Counter(
+            ln["sha256"]
+            for ln in jentry.get("lines", [])
+            if not (ln.get("thread_id") and ln["thread_id"].lower() in preserved_tids)
+        )
+        if not removable_counts:
+            continue
+        outcome, _ = _rollback_jsonl_file_same_inode(
+            jp,
+            removable_counts,
+            existed_before=bool(jentry.get("existed_before", True)),
+            verify_quiescence=False,
+        )
+        if outcome == "removed":
+            removed_files += 1
+        elif outcome == "restored":
+            restored_files += 1
+
+    for fentry in iso_data["files"]:
+        fp = assert_path_within_roots(Path(fentry["path"]), iso_allowed)
+        owner_tid = str(fentry.get("owner_thread_id") or "").lower()
+        owner_pid = fentry.get("owner_project_id")
+        if owner_tid and owner_tid in preserved_tids:
+            preserved_files.append(str(fp))
+            continue
+        if owner_pid and owner_pid in preserved_projects:
+            preserved_files.append(str(fp))
+            continue
+        if not fp.is_file():
+            continue
+        cur_sha = sha256_file(fp)
+        if fentry.get("sha256_before") and cur_sha == fentry.get("sha256_before"):
+            continue
+        if cur_sha != fentry.get("sha256_after"):
+            preserved_files.append(str(fp))
+            continue
+        if fentry.get("existed_before") and fentry.get("backup_rel_path"):
+            bk = _validated_backup_file(bdir, fentry["backup_rel_path"])
+            write_bytes_atomic(fp, bk.read_bytes())
+            restored_files += 1
+        else:
+            fp.unlink()
+            removed_files += 1
+
+    cat_meta = iso_data["catalog"]
+    if cat_meta and cat_meta.get("path"):
+        cat_path = assert_path_within_roots(Path(cat_meta["path"]), iso_allowed)
+        if cat_path.is_file():
+            remove_pids = set(cat_meta.get("added_project_ids", [])) - preserved_projects
+            if remove_pids:
+                try:
+                    cat_obj = json.loads(cat_path.read_text(encoding="utf-8"))
+                except Exception:
+                    cat_obj = None
+                if isinstance(cat_obj, dict) and isinstance(cat_obj.get("projects"), list):
+                    remaining = [p for p in cat_obj["projects"] if p.get("project_id") not in remove_pids]
+                    if not remaining and not cat_meta.get("existed_before", False):
+                        cat_path.unlink()
+                        removed_files += 1
+                    elif len(remaining) != len(cat_obj["projects"]):
+                        cat_obj["projects"] = remaining
+                        cat_obj["updated_at"] = utc_now_iso()
+                        write_json_atomic(cat_path, cat_obj)
+                        restored_files += 1
+
+    removed_dirs = 0
+    for d in sorted((Path(x) for x in iso_data["dirs"]), key=lambda p: len(p.parts), reverse=True):
+        try:
+            dp = assert_path_within_roots(d, iso_allowed)
+        except MigrationError:
+            continue
+        if dp.is_dir() and not is_link_or_reparse(dp):
+            try:
+                dp.rmdir()
+                removed_dirs += 1
+            except OSError:
+                pass
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "complete": True,
+        "status": "restored_to_isolated_copy",
+        "recovery_mode": "isolated_copy",
+        "live_target_modified": False,
+        "partial_db_rollback_committed": False,
+        "offline_boundary": _OFFLINE_BOUNDARY_NOTICE,
+        "action": "rollback",
+        "backup_dir": str(bdir),
+        "restore_to": str(restore_root),
+        "restored_codex_home": str(iso_codex),
+        "restored_agents_skills_dir": str(iso_agents) if agents_copied else None,
+        "restored_project_root": str(iso_proj) if proj_copied else None,
+        "rolled_back_threads": removed_threads,
+        "restored_files": restored_files,
+        "removed_files": removed_files,
+        "removed_dirs": removed_dirs,
+        "preserved_modified_threads": sorted(preserved_tids),
+        "preserved_post_migration_threads": sorted(post_migration_threads),
+        "preserved_modified_files": sorted(preserved_files),
+        "preserved_projects": sorted(preserved_projects),
+        "isolated_copy_cost": {
+            "copied_bytes": copied_bytes,
+            "cutover_required": True,
+            "cutover_hint": (
+                f"Stop all Codex processes, inspect {iso_codex}, then swap it into {live_codex} "
+                "(live CODEX_HOME was not modified)."
+            ),
+        },
+        "deferred_reason": None,
+        "active_writers": [],
+        "deferred_jsonl_rollbacks": [],
+    }
+    write_json_atomic(restore_root / "restore-report.json", result)
+    return result
+
+
+def rollback_migration(backup_dir: Path, *, restore_to: Path | None = None) -> dict[str, Any]:
+    """Offline in-place rollback (stop Codex first) or zero-mutation isolated-copy recovery (--restore-to)."""
     bdir = backup_dir.expanduser().resolve()
     if is_link_or_reparse(bdir):
         raise MigrationError(f"Refusing to read symlink backup directory: {bdir}", code="unsafe_backup_path")
@@ -1151,6 +1617,10 @@ def rollback_migration(backup_dir: Path) -> dict[str, Any]:
         raise MigrationError("Unsupported rollback journal schema", code="invalid_journal")
 
     allowed_roots = _validated_allowed_roots(bdir, journal)
+    if restore_to is not None:
+        return _rollback_to_isolated_copy(
+            bdir=bdir, journal=journal, allowed_roots=allowed_roots, restore_to=restore_to
+        )
     codex_home = Path(journal["target_codex_home"]).expanduser().resolve()
     with acquire_migration_lock(codex_home / ".sai-migrate.lock"):
         return _execute_rollback_locked(bdir, journal_path, journal, allowed_roots)

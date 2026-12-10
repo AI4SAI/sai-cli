@@ -56,7 +56,7 @@ Every stage can also be run individually via `sai migrate codex <action>` or `py
 | `upload` | Multi-stream parallel chunked SSH upload (default 8 streams x 48 MB, per-chunk SHA-256, automatic resume and remote reassembly). |
 | `import` | Server-side merge (`--preview` default, `--apply` writes after automatic backup), restores sidebar project trees, `cwd`, `project_id`, `history_base` & SQLite byte offsets, and generates the distributed data catalog. |
 | `verify` | Read-only audit of SQLite `integrity_check` / `foreign_key_check`, rollout paths, project roots, turn/projection/history_base byte offsets, and catalog files. |
-| `rollback` | Restores backed-up SQLite databases and files from a backup directory and removes newly created migration files. |
+| `rollback` | Offline in-place surgical rollback (stop Codex first), or zero-mutation isolated-copy recovery via `--restore-to <isolated_dir>`. |
 | `run` | End-to-end `export -> upload -> remote self-deploy -> import -> verify`. |
 | `export-standalone` | Emits one standalone zero-dependency Python 3.9+ `codex_migrate.py`. |
 
@@ -111,10 +111,16 @@ re-run `import --apply` (which automatically recovers any incomplete prior journ
 applying cleanly, leaving zero orphaned files or rows).
 
 ```bash
+# 1. Offline in-place rollback (stop all Codex processes first):
 sai migrate codex rollback <backup-dir>
 # or standalone:
 python3 codex_migrate.py rollback <backup-dir>
+
+# 2. Isolated-copy recovery (safe when target CODEX_HOME cannot be guaranteed offline):
+sai migrate codex rollback <backup-dir> --restore-to /path/to/empty-isolated-dir
 ```
+
+**Offline boundary and isolated-copy trade-off:** native Codex does not expose a single whole-`CODEX_HOME` cross-process exclusive lock covering SQLite databases, rollout transcripts, and JSONL indexes simultaneously. Default in-place `rollback` is therefore an **offline recovery** operation (active-writer detection is a best-effort safety guard that defers/halts destructive steps when open writers are seen, not a substitute for stopping Codex). Whenever live Codex processes may still be active, use `--restore-to <isolated-dir>`: it performs strictly read-only snapshots (SQLite online `backup()` + read-only file copies) with **zero mutations** to live `CODEX_HOME`, builds and verifies the rolled-back state inside `<isolated-dir>/codex`, and requires extra disk space plus a manual offline swap after stopping Codex.
 
 Rollback is surgical and drift-safe: threads created on the server after migration, migrated
 threads that the user subsequently continued or renamed, and edited files or active projects are

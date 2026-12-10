@@ -559,16 +559,28 @@ def format_human_summary(result: dict[str, Any]) -> str:
             *(f"  ISSUE:     {issue}" for issue in result.get("issues", [])),
         ])
     elif action == "rollback":
-        if result.get("status") == "deferred_target_active" or result.get("active_writers"):
+        if result.get("recovery_mode") == "isolated_copy":
+            cost = result.get("isolated_copy_cost", {})
+            lines.extend([
+                f"Isolated-copy rollback completed into {result['restore_to']} (live CODEX_HOME untouched)",
+                f"  Restored:  {result['restored_codex_home']}",
+                f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
+                f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
+                f"  Copied:    {cost.get('copied_bytes', 0) / 1048576:.2f} MB (cutover required after stopping Codex)",
+                f"  Next step: {cost.get('cutover_hint', 'Stop Codex and swap restored_codex_home into CODEX_HOME.')}",
+            ])
+        elif result.get("status") == "deferred_target_active" or result.get("active_writers"):
             lines.append(
-                f"Rollback DEFERRED ({result.get('deferred_reason') or 'active_writer_open'}): target CODEX_HOME is active; no changes were made ({result['backup_dir']})"
+                f"Offline in-place rollback DEFERRED ({result.get('deferred_reason') or 'active_writer_open'}): target CODEX_HOME is active ({result['backup_dir']})"
             )
             for item in result.get("active_writers", []):
                 lines.append(f"  Active:    {item['path']} (pid={item.get('pid')})")
-            lines.append("  Next step: close active Codex writers so target is quiescent, then re-run rollback on the same backup directory.")
+            lines.append("  Boundary:  Native Codex has no whole-CODEX_HOME exclusive lock; in-place rollback requires Codex to be stopped first.")
+            lines.append(f"  Safe copy: {result.get('recommended_safe_alternative', 're-run with --restore-to <isolated_dir>')} (zero writes to live CODEX_HOME)")
+            lines.append("  Or retry:  stop all Codex processes, then re-run rollback on the same backup directory.")
         else:
             lines.extend([
-                f"Rollback completed from {result['backup_dir']}",
+                f"Offline in-place rollback completed from {result['backup_dir']}",
                 f"  Threads:   {result.get('rolled_back_threads', 0)} rolled back, {len(result.get('preserved_modified_threads', []))} modified preserved, {len(result.get('preserved_post_migration_threads', []))} post-migration preserved",
                 f"  Files:     {result['restored_files']} restored, {result['removed_files']} removed, {len(result.get('preserved_modified_files', []))} modified preserved",
                 f"  Dirs:      {result['removed_dirs']} empty directories removed",
@@ -632,8 +644,15 @@ def add_codex_subparsers(subparsers: Any, *, include_json_flag: bool = True) -> 
     p_ver.add_argument("--project-root", help="cloud project root containing catalog.json")
     p_ver.add_argument("--bundle", help="optional source bundle .zip for cross-checking threads, DBs, and assets")
 
-    p_rb = _add("rollback", "surgically revert a migration while preserving post-migration user work")
+    p_rb = _add(
+        "rollback",
+        "offline in-place rollback (stop Codex first) or zero-mutation --restore-to isolated-copy recovery",
+    )
     p_rb.add_argument("backup_dir", help="backup directory printed by import --apply")
+    p_rb.add_argument(
+        "--restore-to",
+        help="build a verified rolled-back copy inside a fresh empty isolated directory without modifying live CODEX_HOME (safe when target may still be active; requires extra disk space and offline cutover)",
+    )
 
     p_run = _add("run", "one-command end-to-end export, parallel upload, remote import, and verify")
     p_run.add_argument("--target", required=True, help="SSH target (e.g. sai or user@host)")
@@ -674,7 +693,7 @@ def execute_action(action: str, args: argparse.Namespace, *, progress_stream: An
     if action == "verify":
         return verify_codex(target_codex_home=_opt(args.codex_home), target_agents_skills_dir=_opt(args.agents_skills), project_root=_opt(args.project_root), bundle_path=_opt(args.bundle))
     if action == "rollback":
-        return rollback_migration(Path(args.backup_dir))
+        return rollback_migration(Path(args.backup_dir), restore_to=_opt(getattr(args, "restore_to", None)))
     if action == "run":
         return run_end_to_end(target=args.target, apply=bool(args.apply), codex_home=_opt(args.codex_home), agents_skills_dir=_opt(args.agents_skills), output_bundle=_opt(args.output), remote_dir=args.remote_dir, remote_codex_home=args.remote_codex_home, project_root=args.project_root, provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, device_label=args.device_label, jobs=args.jobs, chunk_bytes=args.chunk_mb * 1048576, ssh_opts=args.ssh_opt, update_existing=bool(getattr(args, "update_existing", False)), progress_stream=progress_stream)
     if action == "export-standalone":

@@ -364,14 +364,17 @@ def open_sqlite_readonly(path: Path) -> sqlite3.Connection:
         return sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True, timeout=30.0)
 
 
-def snapshot_sqlite(src: Path, dst: Path) -> None:
+def snapshot_sqlite(src: Path, dst: Path, *, readonly_source: bool = False) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         dst.unlink()
-    try:
-        sconn = sqlite3.connect(str(src), timeout=30.0)
-    except sqlite3.OperationalError:
+    if readonly_source:
         sconn = open_sqlite_readonly(src)
+    else:
+        try:
+            sconn = sqlite3.connect(str(src), timeout=30.0)
+        except sqlite3.OperationalError:
+            sconn = open_sqlite_readonly(src)
     dconn = sqlite3.connect(str(dst))
     try:
         sconn.backup(dconn)

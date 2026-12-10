@@ -2381,6 +2381,233 @@ def test_rollback_defers_when_rollout_writer_active_then_preserves_continued_ses
     assert idx_ids == {srv["server_tid"], spatial_tid}
 
 
+def test_late_post_scan_rollout_writer_never_unlinks_rollout_and_isolated_restore_to_never_mutates_live_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline boundary + isolated-copy recovery:
+    1) Late writer opening rollout AFTER pre-commit scan halts Step 9 so rollout is NEVER unlinked and new msg survives.
+    2) --restore-to builds a verified rolled-back copy inside an isolated dir with strictly ZERO mutations to live CODEX_HOME,
+       even while live writers hold DB/rollout/index open and keep appending; after writer exits, same journal still rolls back cleanly.
+    """
+    from sai_cli.codex_migrate import journal as jrnl_mod
+
+    fx = build_synthetic_windows_codex(tmp_path / "src")
+    bundle = tmp_path / "bundle.zip"
+    cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
+
+    # ---- Part A: Late writer opens rollout AFTER Step 6 scan (GPT v3 exact 2152b2c0 repro!) ----
+    home_a = tmp_path / "srv_late"
+    srv_a = _seed_existing_target_server(home_a)
+    codex_a = srv_a["target_codex"]
+    sess_idx_a = codex_a / "session_index.jsonl"
+    sess_idx_a.write_text(
+        json.dumps({"id": srv_a["server_tid"], "thread_name": "Initial", "updated_at": "2026-12-01T00:00:01Z"}) + "\n",
+        encoding="utf-8",
+    )
+    app_a = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=codex_a,
+        target_agents_skills_dir=home_a / ".agents" / "skills",
+        project_root=home_a / "research" / "projects", provider="sai",
+    )
+    spatial_tid = fx["proj_thread_ids"]["SpatialRNA"]
+    rollout_a = next((codex_a / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+
+    late_writer_script = (
+        "import json, sys\n"
+        "p = sys.argv[1]\n"
+        "fh = open(p, 'ab')\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "rec = {'timestamp': '2026-12-11T04:00:00Z', 'ordinal': 2, 'type': 'response_item', "
+        "'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Late post-scan rollout msg MUST survive'}]}}\n"
+        "fh.write((json.dumps(rec, separators=(',', ':')) + '\\n').encode('utf-8'))\n"
+        "fh.flush()\n"
+        "fh.close()\n"
+        "sys.stdout.write('DONE\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    late_proc_holder: list[subprocess.Popen[str]] = []
+    real_rb_jsonl = jrnl_mod._rollback_jsonl_file_same_inode
+
+    def _spawn_late_rollout_writer_before_jsonl(*args: Any, **kwargs: Any):
+        if not late_proc_holder:
+            p = subprocess.Popen(
+                [sys.executable, "-c", late_writer_script, str(rollout_a)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            assert p.stdout is not None and p.stdout.readline().strip() == "READY"
+            late_proc_holder.append(p)
+        return real_rb_jsonl(*args, **kwargs)
+
+    monkeypatch.setattr(jrnl_mod, "_rollback_jsonl_file_same_inode", _spawn_late_rollout_writer_before_jsonl)
+    try:
+        rb_late = cm.rollback_migration(Path(app_a["backup_dir"]))
+        assert len(late_proc_holder) == 1
+        assert rb_late["ok"] is False
+        assert rb_late["complete"] is False
+        assert rb_late["status"] == "deferred_target_active"
+        assert rb_late["recovery_mode"] == "offline_in_place"
+        assert rb_late["partial_db_rollback_committed"] is True
+        assert "offline" in rb_late["offline_boundary"].lower()
+        assert "--restore-to" in rb_late["recommended_safe_alternative"]
+        # CRITICAL: rollout file MUST NOT have been unlinked when JSONL step deferred!
+        assert rollout_a.is_file()
+
+        lp = late_proc_holder[0]
+        assert lp.stdin is not None and lp.stdout is not None
+        lp.stdin.write("WRITE\n")
+        lp.stdin.flush()
+        assert lp.stdout.readline().strip() == "DONE"
+        lp.wait(timeout=10)
+        assert lp.returncode == 0
+    finally:
+        monkeypatch.setattr(jrnl_mod, "_rollback_jsonl_file_same_inode", real_rb_jsonl)
+        for lp in late_proc_holder:
+            if lp.poll() is None:
+                lp.kill()
+                lp.wait(timeout=5)
+
+    # New message written via the surviving handle AFTER scan MUST survive on disk!
+    assert rollout_a.is_file()
+    assert "Late post-scan rollout msg MUST survive" in rollout_a.read_text(encoding="utf-8")
+
+    # ---- Part B: --restore-to isolated-copy recovery (strictly ZERO mutations to live CODEX_HOME!) ----
+    home_b = tmp_path / "srv_iso"
+    srv_b = _seed_existing_target_server(home_b)
+    codex_b = srv_b["target_codex"]
+    agents_b = home_b / ".agents" / "skills"
+    proj_b = home_b / "research" / "projects"
+    sess_idx_b = codex_b / "session_index.jsonl"
+    sess_idx_b.write_text(
+        json.dumps({"id": srv_b["server_tid"], "thread_name": "Initial", "updated_at": "2026-12-01T00:00:01Z"}) + "\n",
+        encoding="utf-8",
+    )
+    app_b = cm.import_codex(
+        bundle_path=bundle, apply=True, target_codex_home=codex_b,
+        target_agents_skills_dir=agents_b, project_root=proj_b, provider="sai",
+    )
+    rollout_b = next((codex_b / "sessions").rglob(f"*{spatial_tid}.jsonl"))
+    # Rename PEmeta on live target so isolated-copy recovery must preserve that modified thread too!
+    pemeta_tid = fx["proj_thread_ids"]["PEmeta"]
+    tc_b = sqlite3.connect(str(codex_b / "state_5.sqlite"))
+    tc_b.execute("UPDATE threads SET title = 'Renamed PEmeta on live target' WHERE id = ?", (pemeta_tid,))
+    tc_b.commit()
+    tc_b.close()
+
+    def _snapshot_tree_meta(root: Path, *, exclude: set[Path] = frozenset()) -> dict[str, tuple[int, int, str]]:
+        snap: dict[str, tuple[int, int, str]] = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and not cm.is_windows_path(str(p)) and p.resolve() not in exclude:
+                st = p.stat()
+                snap[str(p.relative_to(root))] = (st.st_ino, st.st_size, cm.sha256_file(p))
+        return snap
+
+    # Start a live writer holding SpatialRNA rollout + session_index.jsonl open across --restore-to!
+    iso_writer_script = (
+        "import json, sys\n"
+        "rp, sp = sys.argv[1], sys.argv[2]\n"
+        "rfh = open(rp, 'ab')\n"
+        "sfh = open(sp, 'ab')\n"
+        "sys.stdout.write('READY\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "rec = {'timestamp': '2026-12-11T05:00:00Z', 'ordinal': 2, 'type': 'response_item', "
+        "'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Live msg during isolated restore'}]}}\n"
+        "rfh.write((json.dumps(rec, separators=(',', ':')) + '\\n').encode('utf-8'))\n"
+        "rfh.flush()\n"
+        "rfh.close()\n"
+        "sfh.close()\n"
+        "sys.stdout.write('DONE\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    iso_proc = subprocess.Popen(
+        [sys.executable, "-c", iso_writer_script, str(rollout_b), str(sess_idx_b)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert iso_proc.stdout is not None and iso_proc.stdin is not None
+        assert iso_proc.stdout.readline().strip() == "READY"
+
+        live_meta_before = _snapshot_tree_meta(codex_b)
+
+        # Reject overlapping or non-empty --restore-to paths cleanly
+        with pytest.raises(cm.MigrationError) as exc_overlap:
+            cm.rollback_migration(Path(app_b["backup_dir"]), restore_to=codex_b / "inside_live")
+        assert exc_overlap.value.code == "unsafe_restore_target"
+
+        non_empty_iso = tmp_path / "non_empty_iso"
+        non_empty_iso.mkdir()
+        (non_empty_iso / "keep.txt").write_text("existing\n", encoding="utf-8")
+        with pytest.raises(cm.MigrationError) as exc_nonempty:
+            cm.rollback_migration(Path(app_b["backup_dir"]), restore_to=non_empty_iso)
+        assert exc_nonempty.value.code == "restore_target_not_empty"
+
+        # Execute --restore-to via CLI (`sai migrate codex rollback ... --restore-to ...`) while live writers are open!
+        iso_dir = tmp_path / "isolated_recovery"
+        out_cli, err_cli = StringIO(), StringIO()
+        rc_cli = sai_main(
+            ["migrate", "codex", "rollback", str(app_b["backup_dir"]), "--restore-to", str(iso_dir)],
+            environ={"PATH": os.environ.get("PATH", "")},
+            stdout=out_cli,
+            stderr=err_cli,
+        )
+        assert rc_cli == 0, err_cli.getvalue()
+        iso_res = json.loads(out_cli.getvalue())
+        assert iso_res["ok"] is True
+        assert iso_res["complete"] is True
+        assert iso_res["status"] == "restored_to_isolated_copy"
+        assert iso_res["recovery_mode"] == "isolated_copy"
+        assert iso_res["live_target_modified"] is False
+        assert iso_res["isolated_copy_cost"]["cutover_required"] is True
+        assert iso_res["isolated_copy_cost"]["copied_bytes"] > 0
+        assert iso_res["rolled_back_threads"] == 11  # 12 migrated - 1 renamed PEmeta preserved!
+        assert iso_res["preserved_modified_threads"] == [pemeta_tid]
+        assert (iso_dir / "restore-report.json").is_file()
+
+        # Live target CODEX_HOME (including journal.json!) MUST be 100% byte-for-byte & inode-for-inode UNCHANGED!
+        live_meta_after = _snapshot_tree_meta(codex_b)
+        assert live_meta_after == live_meta_before
+
+        # Isolated copy MUST be valid, readable, and rolled back cleanly!
+        iso_codex = Path(iso_res["restored_codex_home"])
+        ic = sqlite3.connect(str(iso_codex / "state_5.sqlite"))
+        try:
+            assert ic.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert ic.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert {r[0] for r in ic.execute("SELECT id FROM threads")} == {srv_b["server_tid"], pemeta_tid}
+            assert ic.execute("SELECT title FROM threads WHERE id = ?", (pemeta_tid,)).fetchone()[0] == "Renamed PEmeta on live target"
+            assert {r[0] for r in ic.execute("SELECT id FROM projects")} == {fx["project_ids"]["PEmeta"]}
+        finally:
+            ic.close()
+        iso_idx_ids = {json.loads(ln)["id"] for ln in (iso_codex / "session_index.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()}
+        assert iso_idx_ids == {srv_b["server_tid"], pemeta_tid}
+
+        # Live writer appends a new message to live rollout and closes -> target becomes offline/quiescent
+        iso_proc.stdin.write("WRITE\n")
+        iso_proc.stdin.flush()
+        assert iso_proc.stdout.readline().strip() == "DONE"
+        iso_proc.wait(timeout=10)
+        assert iso_proc.returncode == 0
+    finally:
+        if iso_proc.poll() is None:
+            iso_proc.kill()
+            iso_proc.wait(timeout=5)
+
+    assert "Live msg during isolated restore" in rollout_b.read_text(encoding="utf-8")
+
+    # ---- Part C: Now that live writer exited, offline in-place rollback on the SAME untouched journal completes cleanly! ----
+    rb_final = cm.rollback_migration(Path(app_b["backup_dir"]))
+    assert rb_final["ok"] is True
+    assert rb_final["complete"] is True
+    assert rb_final["status"] == "rolled_back"
+    assert rb_final["recovery_mode"] == "offline_in_place"
+    assert set(rb_final["preserved_modified_threads"]) == {spatial_tid, pemeta_tid}
+    assert rb_final["rolled_back_threads"] == 10
+    assert "Live msg during isolated restore" in rollout_b.read_text(encoding="utf-8")
+
+
+
 
 
 

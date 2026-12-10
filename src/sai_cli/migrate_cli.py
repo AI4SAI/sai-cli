@@ -74,7 +74,8 @@ def register_migrate_command(
             "executables": (),
             "requirements": (),
             "notes": (
-                "Restores backed-up SQLite databases and files from the backup directory created by import --apply and removes newly created migration files.",
+                "Default in-place rollback is an offline recovery operation (native Codex has no single whole-CODEX_HOME exclusive lock across SQLite, rollouts, and JSONL indexes); stop Codex first so the target is quiescent.",
+                "Pass --restore-to <isolated_dir> whenever target CODEX_HOME may still be active to snapshot read-only and build a verified rolled-back copy in <isolated_dir> with zero mutations to live CODEX_HOME (requires extra disk space and an offline cutover step).",
             ),
         },
         "run": {
@@ -122,7 +123,15 @@ def handle_migrate_command(
     try:
         result = execute_action(args.migrate_action, args, progress_stream=progress)
     except MigrationError as exc:
-        if exc.code in {"invalid_argument", "source_not_found", "bundle_not_found", "target_not_found", "journal_not_found"}:
+        if exc.code in {
+            "invalid_argument",
+            "source_not_found",
+            "bundle_not_found",
+            "target_not_found",
+            "journal_not_found",
+            "unsafe_restore_target",
+            "restore_target_not_empty",
+        }:
             raise ConfigError(exc.message, code=exc.code) from None
         raise SaiCliError(code=exc.code, message=exc.message, exit_code=1) from None
 
