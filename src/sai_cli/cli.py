@@ -363,14 +363,20 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
                          + (_ALLOCATION_NOTES if command == "allocation" else ()))
 
     cost_parser = job_commands.add_parser("cost", help="show non-final running job cost estimates")
-    cost_parser.add_argument("job_id", nargs="?", help="current job ID; omit to read the authorized scope")
+    from .running_estimates import ESTIMATE_SORT_FIELDS
+    cost_selection = cost_parser.add_mutually_exclusive_group()
+    cost_selection.add_argument("job_id", nargs="?", help="native job detail with estimate (also needs sai.compute.read)")
+    cost_selection.add_argument("--job-id", dest="billing_job_id", help="select an exact job or array task from the billing snapshot")
+    cost_selection.add_argument("--sort", choices=tuple(ESTIMATE_SORT_FIELDS), help="sort the complete snapshot, highest first; missing values last")
     _add_connection_arguments(cost_parser, suppress_defaults=True)
     _add_job_scope_arguments(cost_parser)
     cost_parser.add_argument("--partition", help="partition narrowing filter")
     _add_format_argument(cost_parser)
+    from .job_observations import JOB_SELECTOR_RE
     _operation(cost_parser, source="portal", scopes=("sai.billing.read",), cluster=True,
-               requirements=({"when": "job_id is supplied", "scopes": ["sai.compute.read"]},),
-               notes=("Non-final estimates; omit job_id for the scoped list. No client-side pricing.",))
+               requirements=({"when": "a positional JOB_ID selects native scheduler detail", "positional": "job_id",
+                              "pattern": JOB_SELECTOR_RE.pattern, "scopes": ["sai.compute.read"]},),
+               notes=("The billing snapshot supports --sort and --job-id. Values are non-final estimates.",))
 
     from .job_observation_cli import observation_parsers
     for command_parser in observation_parsers(job_commands):
@@ -1254,7 +1260,7 @@ def main(
             result = client.job_placement(args.job_id, query)
         elif args.command == "jobs" and args.jobs_command == "cost":
             result = (client.job_cost(args.job_id, query) if args.job_id is not None
-                      else client.running_estimates(query))
+                      else client.running_estimates(query, job_id=args.billing_job_id, sort_by=args.sort))
         else:
             raise ContractError("the selected command is not implemented")
 
@@ -1303,9 +1309,10 @@ def main(
                 subcommand = "invitation"
             if subcommand:
                 path.append(subcommand)
-            from .discovery import describe, authorization_scopes
+            from .discovery import authorization_path, describe, authorization_scopes
             operation = describe(parser, path)
             if operation["detailed"] and operation["operations"][0]["required_scopes"]:
+                path = authorization_path(operation["operations"][0], args)
                 required = authorization_scopes(parser, path)
                 if missing_scope and not preserve_reason:
                     exc.message = "Permission is missing"

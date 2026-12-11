@@ -1,11 +1,14 @@
 """Final job-charge pages using the same validated amounts as managed Runs."""
 from datetime import date, datetime
 import re
+from shutil import get_terminal_size
+from textwrap import fill
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import ContractError
+from .job_resource_evidence import job_resource_evidence
 from .managed_runs import ManagedReadResult, _boolean, _integer, _object, _text, _time, _token
-from .render import _line, format_decimal
+from .render import _line, format_decimal, job_resource_basis_lines, physical_gpu_hours_text
 from .run_cost import cost_fields, cost_lines
 
 
@@ -60,6 +63,7 @@ class JobCharges(ManagedReadResult):
                 item[key] = _text(row, key, request_id)
             item['slurm_job_id_raw'] = _text(row, 'slurm_job_id_raw', request_id, nullable=True)
             item['resource_count'] = _integer(row, 'resource_count', request_id)
+            item.update(job_resource_evidence(row, request_id))
             item.update(cost_fields(row, request_id))
             if calendar_zone is not None:
                 if item['settled_at'] is None:
@@ -84,28 +88,41 @@ class JobCharges(ManagedReadResult):
         return cls(result)
 
 
-def render_job_charges(result: JobCharges, *, detail: bool = False, site_label: str | None = None) -> str:
+def render_job_charges(result: JobCharges, *, detail: bool = False, site_label: str | None = None,
+                       width: int | None = None) -> str:
     from .messages import display_site_name
     data = result.values
+    width = max(20, width if width is not None else get_terminal_size().columns)
     if detail:
         item = data['items'][0]
         return '\n'.join([f"{item['slurm_job_id_raw'] or item['slurm_job_id']} · {item['slurm_account']}",
-            item['job_key'], *cost_lines(ManagedReadResult({**item, 'queried_at': data['queried_at']}))]) + '\n'
+            item['job_key'], f"Physical GPU-h: {physical_gpu_hours_text(item)}",
+            *job_resource_basis_lines(item, width=width),
+            *cost_lines(ManagedReadResult({**item, 'queried_at': data['queried_at']}))]) + '\n'
     rows = []
     for item in data['items']:
         amounts = item['amounts']
         rows.append((item['slurm_job_id_raw'] or item['slurm_job_id'], item['slurm_account'],
                      format_decimal(amounts['cash_amount']) if item['cash_visible'] else 'Hidden',
                      format_decimal(amounts['sai_credit_amount'], trim=True) if item['cash_visible'] else 'Hidden',
-                     item['settled_at'] or 'Unknown'))
-    headings = ('Job', 'Account', 'Cash CNY', 'SAI Credit', 'Settled UTC')
+                     item['settled_at'] or 'Unknown', physical_gpu_hours_text(item)))
+    headings = ('Job', 'Account', 'Cash CNY', 'SAI Credit', 'Settled UTC', 'Physical GPU-h')
     widths = [max(len(header), *(len(row[index]) for row in rows)) if rows else len(header)
               for index, header in enumerate(headings)]
-    lines = [f"Settled job charges · {display_site_name(site_label, data['site_id'])}"]
+    lines = [fill(f"Settled job charges · {display_site_name(site_label, data['site_id'])}", width)]
     if rows:
-        lines.extend((_line(headings, widths), *(_line(row, widths) for row in rows)))
+        tabular = sum(widths) + 2 * (len(widths) - 1) <= width
+        if tabular:
+            lines.append(_line(headings, widths))
+        for row, item in zip(rows, data['items'], strict=True):
+            if tabular:
+                lines.append(_line(row, widths))
+            else:
+                lines.append('')
+                lines.extend(f"{heading}: {value}" for heading, value in zip(headings, row, strict=True))
+            lines.extend(job_resource_basis_lines(item, width=width))
     else:
         lines.append('No settled charges in this scope.')
     if data['has_more']:
-        lines.append('More records are available; JSON includes the next cursor.')
+        lines.append(fill('More records are available; JSON includes the next cursor.', width))
     return '\n'.join(lines) + '\n'

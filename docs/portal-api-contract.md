@@ -586,6 +586,15 @@ the option is true. Missing billing scope returns `job_cost_read_denied` without
 a native read; ordinary job reads remain available. This does not add an option
 to the CLI list route, change a grant, or put prices in the site gateway.
 
+The financial snapshot forms `sai jobs cost` and `sai jobs cost --job-id JOB_ID`
+only require `sai.billing.read`. An explicit `--job-id` selects matching rows
+after the complete authorized snapshot is validated, and preserves the billing
+envelope. The default list order is Portal's. `--sort effective-estimate` sorts
+by cash before credit. `--sort physical-gpu-hours` sorts by the reported physical
+allocation hours. Both are stable descending decimal orders with missing values
+last. The client reads resource explanations from the estimate or the settled
+charge's frozen evidence, including all dominant resources.
+
 `sai jobs cost JOB_ID` uses this existing central detail-cost request even when ordinary
 jobs use a direct site origin. It reads one job with an exact grant, without
 list pagination or a partition filter. Explicit state filters only narrow the
@@ -593,6 +602,9 @@ read; without one, state changes remain visible. The attached item is validated
 against its parent job. CLI cost JSON also preserves `has_more=false` and the validated freshness
 `observed_at`, `ttl_seconds`, `age_seconds`, `stale` fields alongside `queried_at`.
 This additive serialization keeps machine consumers from guessing freshness.
+For device consent, `sai auth login --for jobs cost` requests the billing
+scope. `sai auth login --for jobs cost 42_0` additionally requests compute
+for the positional native-detail form. Login never performs the job query.
 The whole observation
 is returned as one response; neither another list nor a local price join is
 used. Unsupported producers fail explicitly, with no fallback to a broad read.

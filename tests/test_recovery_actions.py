@@ -56,6 +56,24 @@ def _selection(profile):
     return ["--config", str(profile), "--profile", "research"]
 
 
+@pytest.mark.parametrize(("command", "target", "scopes"), [
+    (["jobs", "cost"], ["jobs", "cost"], {"sai.billing.read"}),
+    (["jobs", "charges"], ["jobs", "charges"], {"sai.billing.read"}),
+    (["jobs", "cost", "42_0"], ["jobs", "cost", "42_0"], {"sai.billing.read", "sai.compute.read"}),
+])
+def test_job_financial_and_native_forms_request_only_their_selected_permissions(tmp_path, command, target, scopes):
+    env = _environment(tmp_path)
+    with _server() as (origin, server):
+        profile = _profile(tmp_path, origin)
+        failure = _error(_run(["sai", *command, *_selection(profile)], env, cwd=tmp_path, expected=3))
+        action = ["sai", "auth", "login", "--for", *target]
+        recovery = failure["recovery"]["argv"]
+        assert recovery[:len(action)] == action
+        _run(recovery, env, cwd=tmp_path)
+        assert set(server.requested_scope.split()) == {"openid", "offline_access", *scopes}
+        assert not any(entry["path"].startswith("/v1/slurm") for entry in server.requests)
+
+
 def _run(argv, env, *, cwd, expected=0):
     completed = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True,
                                encoding="utf-8", shell=False, timeout=6)

@@ -187,7 +187,7 @@ class JsonTransport:
         timeout_seconds: float,
         allow_insecure_http: bool = False,
         opener: OpenerDirector | None = None,
-        max_response_bytes: int = _MAX_RESPONSE_BYTES,
+        max_response_bytes: int | None = None,
     ) -> None:
         self.base_url = normalize_base_url(base_url, allow_insecure_http=allow_insecure_http)
         self.timeout_seconds = timeout_seconds
@@ -237,6 +237,7 @@ class JsonTransport:
         json_body: Mapping[str, object] | None = None,
         form_body: Mapping[str, str | int] | None = None,
         allow_empty_response: bool = False,
+        response_limit: int | None = None,
     ) -> JsonResponse:
         if not path.startswith("/") or path.startswith("//"):
             raise ConfigError("API request path is invalid")
@@ -299,11 +300,14 @@ class JsonTransport:
         try:
             with self._opener.open(request, timeout=self.timeout_seconds) as response:
                 response_request_id = response.headers.get("X-Request-ID") or response.headers.get("X-SAI-Request-ID") or request_id
+                limit = _MAX_RESPONSE_BYTES if response_limit is None else response_limit
+                if self.max_response_bytes is not None:
+                    limit = self.max_response_bytes if response_limit is None else min(limit, self.max_response_bytes)
                 content_length = response.headers.get("Content-Length")
-                if content_length and content_length.isdigit() and int(content_length) > self.max_response_bytes:
+                if content_length and content_length.isdigit() and int(content_length) > limit:
                     raise ContractError("the server response is too large", request_id=response_request_id)
-                data = response.read(self.max_response_bytes + 1)
-                if len(data) > self.max_response_bytes:
+                data = response.read(limit + 1)
+                if len(data) > limit:
                     raise ContractError("the server response is too large", request_id=response_request_id)
                 payload = _decode_json(
                     data,

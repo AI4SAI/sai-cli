@@ -81,7 +81,13 @@ def test_effects_scope_minima_and_readback_do_not_invent_authority():
     assert write['site_required'] is False and write['site_option'] is False and write['readback']==['account','defaults']
     assert not {'site','cluster'}&{row['name'] for row in write['parameters']}
     assert any('accepted does not mean applied' in note for note in write['notes'])
-    assert operation('jobs','cost')['conditional_requirements']==[{'when':'job_id is supplied','scopes':['sai.compute.read']}]
+    cost = operation('jobs', 'cost')
+    assert cost['required_scopes'] == ['sai.billing.read']
+    detail, = cost['conditional_requirements']
+    assert detail['positional'] == 'job_id' and detail['scopes'] == ['sai.compute.read']
+    code, table, _ = invoke(['describe', 'jobs', 'cost', '--format', 'table'])
+    assert code == 0 and 'Required scopes: sai.billing.read' in table
+    assert 'positional JOB_ID' in table and 'sai.compute.read' in table
     invitation = operation('invitations', 'accept')
     assert invitation['effect'] == 'read' and invitation['required_scopes'] == ['sai.collaboration.invitations.read']
     assert invitation['conditional_requirements'] == [{'when': '--apply is supplied', 'effect': 'business_write',

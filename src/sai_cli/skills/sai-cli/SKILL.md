@@ -120,6 +120,35 @@ Report denied access (403) and changed node membership (409,
 `job_execution_nodes_changed`) with the returned error. Read metrics only for
 the executions and nodes the user selected.
 
+## Read job costs
+
+`sai jobs cost --site SITE` reads the complete authorized in-flight estimate
+snapshot in Portal order. Examples for a selected site:
+
+```bash
+sai jobs cost --site SITE --sort effective-estimate
+sai jobs cost --site SITE --sort physical-gpu-hours
+sai jobs cost --site SITE --job-id 42_0
+sai jobs charges --site SITE --job-id 42_0 --format table
+```
+
+The first sort uses `cash_before_credit_cny`. The second uses the reported
+`physical_gpu_hours`. Both put higher values first, preserve source order for
+ties, and place missing values after known zeroes. `--job-id` selects matching
+rows in the financial snapshot. Settled charges retain Portal's pagination.
+These reads use `sai.billing.read`. Request that permission with
+`sai auth login --for jobs cost` or `sai auth login --for jobs charges`.
+
+`--format table` shows physical GPU hours, allocations, capacity ratios and all
+reported dominant resources. In-flight estimates use the current pricing
+evidence. Settled charges use the frozen job evidence. Leave missing evidence
+unrecorded. Billing units and catalog gross amounts have distinct meanings.
+
+Use the positional form `sai jobs cost 42_0 --site SITE` for an explicitly
+requested native scheduler detail with its attached estimate. That form also
+requires `sai.compute.read`, and keeps its `jobs/v1` JSON. To authorize it,
+include the positional ID in `sai auth login --for jobs cost 42_0`.
+
 ## Complete a requested management task
 
 Read the exact operation's effect, arguments and readback before invoking it.
