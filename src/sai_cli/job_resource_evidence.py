@@ -7,7 +7,6 @@ import re
 from .errors import ContractError
 
 
-_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _HOURS = re.compile(r"(?:0|[1-9][0-9]*)\.[0-9]{8}")
 _ALLOCATED = ("cpu", "mem_mb", "gpu")
 _RATIOS = ("cpu", "mem", "gpu")
@@ -23,10 +22,11 @@ def _dimensions(source: object, keys: tuple[str, ...], request_id: str) -> dict:
         if type(value) not in (int, float, str):
             raise ContractError(request_id=request_id)
         text = str(value)
-        if len(text) > 128 or not _DECIMAL.fullmatch(text):
+        if len(text) > 128 or not text.isprintable():
             raise ContractError(request_id=request_id)
         try:
-            Decimal(text)
+            if not Decimal(text).is_finite():
+                raise ContractError(request_id=request_id)
         except InvalidOperation as exc:
             raise ContractError(request_id=request_id) from exc
     return values

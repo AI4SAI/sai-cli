@@ -105,6 +105,25 @@ def test_http_job_charge_detail_preserves_purchase_segments(tmp_path):
         assert len(calls) == 2
 
 
+def test_charge_page_keeps_frozen_decimal_spellings_and_tied_resources(tmp_path):
+    body = sample()
+    first, = body["items"]
+    body["items"].append({**first, "job_key": "slurm:site-a:72", "slurm_job_id_raw": "42_1"})
+    body["count"] = 2
+    for row, cpu_ratio in zip(body["items"], (".5", "+0.50"), strict=True):
+        row["resource_calculation"] = {
+            "allocated": {"cpu": 8, "gpu": 1},
+            "ratios": {"cpu": cpu_ratio, "gpu": "0.5"},
+            "dominant_resources": ["cpu", "gpu"],
+        }
+    with http_endpoint(lambda *_: (200, body)) as (origin, _):
+        out, err = StringIO(), StringIO()
+        rc = main(["jobs", "charges", "--site", "site-a", "--base-url", origin],
+                  environ={"SAI_TOKEN": "test-user", "XDG_CONFIG_HOME": str(tmp_path)}, stdout=out, stderr=err)
+    assert rc == 0, err.getvalue()
+    assert json.loads(out.getvalue()) == body
+
+
 def test_requested_account_name_is_bound_without_losing_legacy_aliases(tmp_path):
     body = sample()
     body.update(scope='org_account', account_id='org-account-id', account='legacy-research')
