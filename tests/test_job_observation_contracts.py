@@ -74,9 +74,31 @@ def test_metric_series_preserves_samples_and_distinct_source_windows():
     data = measurements()
     data["series"].append({**data["series"][0], "after": 170, "before": 180, "points": [[175, 6]]})
     assert parse_samples(data, after=1, before=300) == data
-    data.update(status="available", reason=None, device_ref=GPU)
-    assert parse_samples(data, device_ref=GPU) == data
     data.update(status="unavailable", reason="source_binding_missing", series=[], device_ref=None)
+    assert parse_samples(data) == data
+
+
+@pytest.mark.parametrize(("metric", "unit"), [
+    ("gpu.utilization", "%"), ("gpu.memory", "MiB"), ("gpu.power", "W"), ("gpu.temperature", "\u00b0C"),
+])
+def test_fixed_gpu_units_and_complete_samples(metric, unit):
+    data = measurements()
+    data.update(status="available", reason=None, metric=metric, device_ref=GPU)
+    row = data["series"][0]
+    row.update(after=100, before=180, unit=unit, points=[[t, 0] for t in range(104, 180, 5)])
+    assert parse_samples(data, device_ref=GPU) == data
+    row["unit"] = "Hz"
+    with pytest.raises(ContractError):
+        parse_samples(data, device_ref=GPU)
+
+
+def test_missing_samples_need_a_coverage_reason():
+    data = measurements()
+    data.update(status="available", reason=None)
+    with pytest.raises(ContractError):
+        parse_samples(data)
+    data["series"][0]["points"] = [[106, None], [111, None]]
+    data.update(status="partial", reason="no_samples")
     assert parse_samples(data) == data
 
 

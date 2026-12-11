@@ -21,10 +21,11 @@ _UINT64_MAX = "18446744073709551615"
 _NODE_LIST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\[\],-]{0,4095}")
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,256}")
 
+_GPU_UNITS = {"gpu.utilization": "%", "gpu.power": "W", "gpu.memory": "MiB", "gpu.temperature": "\N{DEGREE SIGN}C"}
 _SCOPES = {
     **dict.fromkeys(("cpu.user", "cpu.system", "memory.available", "ib.received", "ib.sent",
                      "disk.read", "disk.write"), "node_context"),
-    **dict.fromkeys(("gpu.utilization", "gpu.power", "gpu.memory", "gpu.temperature"), "allocated_device"),
+    **dict.fromkeys(_GPU_UNITS, "allocated_device"),
     **dict.fromkeys(("job.cpu.user", "job.cpu.system", "job.memory.ram"), "job_cgroup"),
     **dict.fromkeys(("task.cpu_utilization", "task.rss"), "job_task"),
 }
@@ -129,7 +130,8 @@ def _metric_series(value: object, bound: dict, request_id: str) -> dict:
     if not unit.isprintable():
         raise ContractError(request_id=request_id)
     if bound["scope"] == "allocated_device" and (
-        GPU_DEVICE_RE.fullmatch(resource) is None or (bound["device_ref"] is not None and resource != bound["device_ref"])
+        unit != _GPU_UNITS[bound["metric"]] or GPU_DEVICE_RE.fullmatch(resource) is None
+        or (bound["device_ref"] is not None and resource != bound["device_ref"])
     ):
         raise ContractError(request_id=request_id)
     if bound["scope"] == "job_cgroup" and (
@@ -151,9 +153,12 @@ def _metric_series(value: object, bound: dict, request_id: str) -> dict:
         if not isinstance(point, list) or len(point) != 2:
             raise ContractError(request_id=request_id)
         stamp, reading = point
-        if (type(stamp) is not int or not previous < stamp < before or stamp - width + 1 < after
-                or reading is not None and (type(reading) not in (int, float)
-                                            or not -sys.float_info.max <= reading <= sys.float_info.max)):
+        if type(stamp) is not int or not previous < stamp < before or stamp - width + 1 < after:
+            raise ContractError(request_id=request_id)
+        if reading is None:
+            if bound["status"] == "available":
+                raise ContractError(request_id=request_id)
+        elif type(reading) not in (int, float) or not -sys.float_info.max <= reading <= sys.float_info.max:
             raise ContractError(request_id=request_id)
         previous = stamp
     return {"resource": resource, "unit": unit, "after": after, "before": before,
@@ -183,5 +188,6 @@ def parse_metrics(payload: object, *, site_id: str, cluster_id: str | None, job_
             or (status == "unavailable") != (not series)
             or result["scope"] == "job_task" and (status, reason) != ("unavailable", "source_binding_missing")):
         raise ContractError(request_id=request_id)
-    result.update(status=status, reason=reason, series=[_metric_series(row, result, request_id) for row in series])
+    result.update(status=status, reason=reason)
+    result["series"] = [_metric_series(row, result, request_id) for row in series]
     return result
