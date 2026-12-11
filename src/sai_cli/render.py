@@ -80,6 +80,7 @@ _RUNNING_ESTIMATE_COLUMNS = (
     ("state", "State"),
     ("gross", "Standard"),
     ("cash", "Cash before Credit"),
+    ("physical_gpu_hours", "Physical GPU-h"),
 )
 
 _JOB_TABLE_NOTES = (
@@ -100,6 +101,33 @@ def format_decimal(value: str, places: int = 2, *, trim: bool = False) -> str:
             return f"{amount:,f}".rstrip("0").rstrip(".")
         text = f"{amount:,.{places}f}"
     return text.rstrip("0").rstrip(".") if trim and "." in text else text
+
+
+def physical_gpu_hours_text(item: dict) -> str:
+    hours = item.get("physical_gpu_hours")
+    return "Not recorded" if hours is None else format_decimal(str(hours), 8, trim=True)
+
+
+def job_resource_basis_lines(item: dict, *, width: int) -> list[str]:
+    calculation = item.get("resource_calculation")
+    if calculation is None:
+        values = ["Resource basis: Not recorded"]
+    else:
+        names = {"cpu": "CPU", "mem": "Memory", "gpu": "GPU"}
+        allocated, ratios = [], []
+        for dimension, label in names.items():
+            memory = dimension == "mem"
+            amount = calculation["allocated"].get("mem_mb" if memory else dimension)
+            if amount is not None:
+                allocated.append(f"{label} {amount}{' MiB' if memory else ''}")
+            ratio = calculation["ratios"].get(dimension)
+            if ratio is not None:
+                ratios.append(f"{label} {ratio}")
+        dominant = [names[key] for key in calculation["dominant_resources"]]
+        values = [f"Allocated: {', '.join(allocated) or 'Not recorded'}",
+                  f"Capacity ratios: {', '.join(ratios) or 'Not recorded'}",
+                  f"Dominant: {' + '.join(dominant) or 'Not recorded'}"]
+    return [fill(line, width, initial_indent="  ", subsequent_indent="    ", break_long_words=False) for line in values]
 
 
 def render_json(payload: dict[str, Any], *, ensure_ascii: bool = False, indent: int | None = 2) -> str:
@@ -186,6 +214,7 @@ def _running_estimate_row(item: RunningEstimateItem) -> dict[str, str]:
         "gross": format_decimal(values["gross_cny"]) if values["gross_cny"] is not None else missing,
         "cash": (format_decimal(values["cash_before_credit_cny"]) if values["cash_before_credit_cny"] is not None
                  else "Restricted" if "cash_price_restricted" in values["uncertainty"] else missing),
+        "physical_gpu_hours": physical_gpu_hours_text(values),
     }
 
 
@@ -424,11 +453,12 @@ def render_running_estimate_table(result: RunningEstimateResult | JobCostResult,
             lines.append(_line((heading for _, heading in _RUNNING_ESTIMATE_COLUMNS), widths))
         for row, item in zip(rows, items, strict=True):
             if tabular:
-                cells = (row[key].rjust(size) if key in {"gross", "cash"} else row[key]
+                cells = (row[key].rjust(size) if key in {"gross", "cash", "physical_gpu_hours"} else row[key]
                          for (key, _), size in zip(_RUNNING_ESTIMATE_COLUMNS, widths, strict=True))
                 lines.append(_line(cells, widths))
             else:
                 lines.extend(f"{heading}: {row[key]}" for key, heading in _RUNNING_ESTIMATE_COLUMNS)
+            lines.extend(job_resource_basis_lines(item.values, width=width))
             uncertainty = [code for code in item.values["uncertainty"]
                            if not (code == "job_not_started" and item.values["estimate_status"] == "not_started")]
             if uncertainty:
