@@ -12,10 +12,12 @@ import sqlite3
 import stat
 import subprocess
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from .common import (
+    BUNDLE_SCHEMA,
     EXCL_SYS_TABLES,
     JOURNAL_SCHEMA,
     MigrationError,
@@ -26,9 +28,11 @@ from .common import (
     copy_file_private_readonly,
     ensure_private_dir,
     is_link_or_reparse,
+    matching_migrated_copy,
     normalize_match_path,
     private_file_mode,
     sha256_file,
+    sha256_stream,
     table_columns,
     table_names,
     utc_now_iso,
@@ -101,11 +105,11 @@ def next_journal_seq(codex_dst: Path) -> int:
     return max_seq + 1
 
 
-def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]:
-    """Return latest committed migration baseline fingerprint per thread from completed journals."""
+def _completed_imports(codex_dst: Path) -> list[dict[str, Any]]:
+    """Read committed imports for this target in migration order."""
     backups_root = codex_dst / "migration-backups"
     if not backups_root.is_dir() or is_link_or_reparse(backups_root):
-        return {}
+        return []
     expected_codex = codex_dst.expanduser().resolve()
     entries: list[tuple[int, str, str, dict[str, Any]]] = []
     for entry in backups_root.iterdir():
@@ -136,8 +140,13 @@ def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]
         seq = journal.get("journal_seq")
         entries.append((seq if isinstance(seq, int) else 0, str(journal.get("created_at") or ""), entry.name, journal))
 
+    return [item[3] for item in sorted(entries, key=lambda item: item[:3])]
+
+
+def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]:
+    """Return latest committed migration baseline fingerprint per thread from completed journals."""
     baselines: dict[str, dict[str, Any]] = {}
-    for _, _, _, journal in sorted(entries, key=lambda item: (item[0], item[1], item[2])):
+    for journal in _completed_imports(codex_dst):
         state_meta = journal.get("written_sqlite", {}).get("state", {})
         if not isinstance(state_meta, dict):
             continue
@@ -148,6 +157,53 @@ def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]
             if isinstance(urec, dict) and isinstance(urec.get("after_fingerprint"), dict):
                 baselines[str(tid).lower()] = urec["after_fingerprint"]
     return baselines
+
+
+def _imported_agent_files(codex_home: Path, skills_root: Path) -> set[Path]:
+    """Recover the exact external assets owned by completed imports into this root."""
+    paths: set[Path] = set()
+    bundles: set[tuple[Path, str]] = set()
+    for journal in _completed_imports(codex_home):
+        recorded_root = journal.get("target_agents_skills_dir")
+        if not isinstance(recorded_root, str) or Path(recorded_root) != skills_root:
+            continue
+        for entry in journal.get("written_files", []):
+            path = Path(entry["path"])
+            if path.is_relative_to(skills_root) and not (entry.get("owner_project_id") or entry.get("owner_thread_id")):
+                paths.add(path)
+        if journal.get("bundle_path") and journal.get("bundle_sha256"):
+            bundles.add((Path(journal["bundle_path"]), journal["bundle_sha256"]))
+
+    # v2 did not record a write for an already-identical asset. Only the
+    # original manifest and matching file bytes can identify that case.
+    for bundle, digest in bundles:
+        if not bundle.is_file() or is_link_or_reparse(bundle):
+            continue
+        try:
+            with bundle.open("rb") as stream:
+                with zipfile.ZipFile(stream) as archive:
+                    manifest = json.loads(archive.read("manifest.json"))
+                if manifest["schema"] != BUNDLE_SCHEMA:
+                    continue
+                unrecorded = [item for item in manifest["files"] if item["scope"] == "agents_skills"
+                              and skills_root / item["rel_path"] not in paths]
+                if not unrecorded:
+                    continue
+                stream.seek(0)
+                if sha256_stream(stream) != digest:
+                    continue
+        except (OSError, zipfile.BadZipFile, KeyError, TypeError, ValueError):
+            continue
+        for item in unrecorded:
+            rel = assert_safe_rel_path(item["rel_path"])
+            if rel.parts[0] == ".system":
+                continue
+            path = assert_path_within_roots(skills_root / rel, [skills_root])
+            if path.is_file() and sha256_file(path) == item["sha256"]:
+                paths.add(path)
+            elif saved := matching_migrated_copy(path, item["sha256"]):
+                paths.add(saved)
+    return paths
 
 
 def _validated_backup_file(bdir: Path, rel_path: str) -> Path:
@@ -1681,24 +1737,14 @@ def _build_isolated_copy_rollback(
             snapshot_dbs=True,
         )
 
-        if live_agents is not None and live_agents != live_codex and live_agents.is_dir():
-            # A shared project/skills root can also contain research data.
-            # At that root only individual skill packages are recursive.
-            skill_roots = [live_agents]
-            if any(path.is_relative_to(live_agents) for path in project_dirs):
-                skill_roots = [p for p in live_agents.iterdir() if p not in snapshot_roots
-                               and not is_link_or_reparse(p) and (p / "SKILL.md").is_file()]
-            for skill_root in skill_roots:
-                copied_bytes += _copy_dir_readonly(
-                    skill_root, iso_agents / skill_root.relative_to(live_agents),
-                    staging_root=staging_root, skip_roots=snapshot_roots,
-                )
-        agents_copied = iso_agents.is_dir()
+        if live_agents is not None:
+            non_codex_files.update(_imported_agent_files(live_codex, live_agents))
         for src_f in non_codex_files:
             src_f = assert_path_within_roots(src_f, allowed_roots)
             dst_f = Path(_map_to_iso(str(src_f)))
             if src_f.is_file() and not dst_f.exists():
                 copied_bytes += _copy_file_stable_private(src_f, dst_f)
+        agents_copied = iso_agents.is_dir()
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
 

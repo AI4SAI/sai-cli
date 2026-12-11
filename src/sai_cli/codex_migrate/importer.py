@@ -43,6 +43,7 @@ from .common import (
     ensure_private_dir,
     ensure_safe_zip_member,
     is_link_or_reparse,
+    matching_migrated_copy,
     is_windows_path,
     open_sqlite_readonly,
     parse_rollout_ids,
@@ -1237,13 +1238,7 @@ def _plan_non_db_writes(
             })
         elif sha256_file(dst_f) == fmeta["sha256"]:
             skipped_identical += 1
-        elif any(
-            sib.is_file() and not is_link_or_reparse(sib)
-            and sib.name.startswith(f"{dst_f.stem}.migrated-")
-            and sib.suffix == dst_f.suffix
-            and sha256_file(sib) == fmeta["sha256"]
-            for sib in (dst_f.parent.iterdir() if dst_f.parent.is_dir() else ())
-        ):
+        elif matching_migrated_copy(dst_f, fmeta["sha256"]) is not None:
             skipped_identical += 1
         else:
             alt = dst_f.with_name(f"{dst_f.stem}.migrated-{stamp}{dst_f.suffix}")

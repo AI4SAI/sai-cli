@@ -21,6 +21,7 @@ from .common import (
     DEFAULT_JOBS,
     TOOL_VERSION,
     MigrationError,
+    assert_path_within_roots,
     assert_safe_rel_path,
     classify_sqlite_db,
     default_agents_skills_dir,
@@ -28,6 +29,7 @@ from .common import (
     ensure_safe_zip_member,
     is_link_or_reparse,
     is_windows_path,
+    matching_migrated_copy,
     open_sqlite_readonly,
     parse_rollout_ids,
     table_columns,
@@ -273,6 +275,10 @@ def _verify_against_bundle(
                 continue
             dst_f = (codex_dst / rel) if scope == "codex" else (agents_dst / rel)
             if not dst_f.is_file():
+                if scope == "agents_skills":
+                    checked = assert_path_within_roots(dst_f.absolute(), [agents_dst.absolute()])
+                    if matching_migrated_copy(checked, fmeta["sha256"]) is not None:
+                        continue
                 missing["missing_assets"] += 1
                 issues.append(f"Migrated asset missing on target: {rel}")
     return missing
