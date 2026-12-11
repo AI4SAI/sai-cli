@@ -127,6 +127,14 @@
               "when": {
                 "type": "string"
               },
+              "positional": {
+                "type": "string",
+                "description": "Positional parameter whose value selects the additional scopes."
+              },
+              "pattern": {
+                "type": "string",
+                "description": "Full-match pattern for the positional value used with auth login --for."
+              },
               "effect": {
                 "enum": ["business_write"]
               },

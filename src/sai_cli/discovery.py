@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from typing import Any
 
 from . import __version__
@@ -103,13 +104,28 @@ def render_description(value: dict) -> str:
     for operation in value["operations"]:
         lines.append(f"sai {' '.join(operation['command'])}  [{operation['effect']}; {operation['source']}]")
         lines.append("  " + operation["summary"])
+        if operation.get("required_scopes"):
+            lines.append("  Required scopes: " + ", ".join(operation["required_scopes"]))
         for condition in operation.get("conditional_requirements", []):
             if "effect" in condition:
                 lines.append(f"  {condition['when']}: {condition['effect']}")
+            if condition.get("scopes"):
+                lines.append(f"  Additional scopes when {condition['when']}: " + ", ".join(condition["scopes"]))
         for parameter in operation.get("parameters", []):
             name = ", ".join(parameter["flags"]) or parameter["name"]
             lines.append(f"  {name}: {parameter['type']}" + (" (required)" if parameter["required"] else ""))
     return "\n".join(lines) + "\n"
+
+
+def authorization_path(operation: dict, args: argparse.Namespace) -> list[str]:
+    """Keep the argument that selects a separately authorized command form."""
+    path = list(operation["command"])
+    for condition in operation["conditional_requirements"]:
+        name = condition.get("positional")
+        value = getattr(args, name, None) if name else None
+        if isinstance(value, str) and re.fullmatch(condition["pattern"], value):
+            path.append(value)
+    return path
 
 
 def authorization_scopes(root: argparse.ArgumentParser, path: list[str]) -> tuple[str, ...]:
@@ -122,14 +138,26 @@ def authorization_scopes(root: argparse.ArgumentParser, path: list[str]) -> tupl
         if tuple(current) in visited:
             continue
         visited.add(tuple(current))
-        description = describe(root, current)
+        argument = None
+        try:
+            description = describe(root, current)
+        except ConfigError:
+            # A leaf may have an optional positional form with extra permissions.
+            description = describe(root, current[:-1])
+            if not description["detailed"] or not any(
+                c.get("positional") and re.fullmatch(c["pattern"], current[-1])
+                for c in description["operations"][0]["conditional_requirements"]
+            ):
+                raise
+            argument = current[-1]
         if not description["detailed"]:
             pending.extend(item["command"] for item in description["operations"])
             continue
         operation = description["operations"][0]
         scopes.update(operation["required_scopes"])
         for condition in operation["conditional_requirements"]:
-            scopes.update(condition.get("scopes", ()))
+            if "positional" not in condition or argument is not None and re.fullmatch(condition["pattern"], argument):
+                scopes.update(condition.get("scopes", ()))
         if operation["readback"]:
             pending.append(operation["readback"])
     if not scopes:

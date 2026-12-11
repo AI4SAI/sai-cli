@@ -42,6 +42,12 @@ interactive terminal or browser-consent operation is labeled explicitly.
 `invitations accept --apply` declares `business_write` and its extra scope in
 `conditional_requirements`; without that flag the command remains a read.
 
+A scoped condition may name an optional `positional` and its full-match
+`pattern`. A device login for the bare command asks for its default scopes.
+Appending that positional value to `auth login --for` selects the extra
+scopes for that form. For example, `--for jobs cost` requests billing, while
+`--for jobs cost 42_0` requests billing and compute for native detail.
+
 For `account set-default`, `readback` is `account defaults`: read valid choices
 and the saved value, submit that expectation with a stable request key, then read
 current preference and site receipts. `accepted` is not `applied`. An uncertain

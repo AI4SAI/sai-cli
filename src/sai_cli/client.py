@@ -325,6 +325,7 @@ class PortalClient:
         *,
         query: dict[str, str | int | None],
         capability_request: dict[str, object] | None,
+        response_limit: int | None = None,
     ) -> JsonResponse:
         lease = self.token_provider.get()
         capability: CapabilityLease | None = None
@@ -339,6 +340,7 @@ class PortalClient:
                 query=query,
                 lease=lease,
                 capability=capability,
+                response_limit=response_limit,
             )
         except AuthenticationError:
             if capability is not None and capability.source == "cache":
@@ -353,6 +355,7 @@ class PortalClient:
                     query=query,
                     lease=lease,
                     capability=refreshed_capability,
+                    response_limit=response_limit,
                 )
             if lease.source != "cache":
                 raise
@@ -372,6 +375,7 @@ class PortalClient:
                 query=query,
                 lease=refreshed,
                 capability=refreshed_capability,
+                response_limit=response_limit,
             )
 
     def _get_with_lease(
@@ -381,6 +385,7 @@ class PortalClient:
         query: dict[str, str | int | None],
         lease: TokenLease,
         capability: CapabilityLease | None = None,
+        response_limit: int | None = None,
     ) -> JsonResponse:
         headers = {"Authorization": f"Bearer {lease.token}"}
         if capability is not None:
@@ -390,6 +395,7 @@ class PortalClient:
             path,
             query=query,
             headers=headers,
+            **({"response_limit": response_limit} if response_limit is not None else {}),
         )
 
     def account_status(self, *, lease: TokenLease) -> AccountStatus:
@@ -982,7 +988,11 @@ class PortalClient:
         )
         return result
 
-    def running_estimates(self, query: JobQuery) -> RunningEstimateResult:
+    def running_estimates(self, query: JobQuery, *, job_id: str | None = None,
+                          sort_by: str | None = None) -> RunningEstimateResult:
+        from .running_estimates import select_estimates, validate_selection
+
+        validate_selection(job_id, sort_by)
         capability_request = (
             query.capability_request(operation="billing.running-estimate")
             if self._cli_surface_enabled
@@ -998,6 +1008,7 @@ class PortalClient:
             # drift into an unsupported server query key.
             query=query.parameters(include_limit=False),
             capability_request=capability_request,
+            response_limit=16 * 1024 * 1024,
         )
         result = RunningEstimateResult.from_payload(
             response.payload,
@@ -1011,7 +1022,7 @@ class PortalClient:
             request_id=response.request_id,
             account_name=request.account_name, states=request.states, partition=request.partition,
         )
-        return result
+        return select_estimates(result, job_id=job_id, sort_by=sort_by)
 
 
 SaiClient = PortalClient

@@ -347,6 +347,7 @@ def test_task_consent_preserves_session_until_approved_and_survives_resume_refre
 def test_task_authorization_rejects_invalid_or_local_target_before_network(tmp_path: Path) -> None:
     with _server() as (origin, server):
         for suffix in (["--for", "jobs", "local"], ["--for", "unknown"],
+                       ["--for", "jobs", "cost", "invalid"], ["--for", "jobs", "cost", "42", "extra"],
                        ["--for", "account", "set-default", "--resume"]):
             out, err = StringIO(), StringIO()
             assert main(["auth", "login", "--base-url", origin, *suffix],
