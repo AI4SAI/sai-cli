@@ -21,7 +21,7 @@ import zipfile
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 TOOL_VERSION = "1.1.0"
 BUNDLE_SCHEMA = "sai-codex-migration-bundle/v1"
@@ -408,12 +408,36 @@ def classify_sqlite_db(filename: str) -> str | None:
     return None
 
 
-def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+def sha256_stream(stream: BinaryIO, chunk_size: int = 1024 * 1024) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(chunk_size), b""):
-            h.update(block)
+    for block in iter(lambda: stream.read(chunk_size), b""):
+        h.update(block)
     return h.hexdigest()
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    with path.open("rb") as stream:
+        return sha256_stream(stream, chunk_size)
+
+
+def is_migrated_copy_name(original: Path, candidate: Path) -> bool:
+    prefix = f"{original.stem}.migrated-"
+    if candidate.parent != original.parent or not candidate.name.startswith(prefix):
+        return False
+    if original.suffix:
+        return candidate.suffix == original.suffix
+    return "." not in candidate.name[len(prefix):] and len(candidate.name) > len(prefix)
+
+
+def matching_migrated_copy(original: Path, digest: str) -> Path | None:
+    """Find the copy retained by import when the original filename conflicted."""
+    if not original.parent.is_dir():
+        return None
+    for sibling in sorted(original.parent.iterdir()):
+        if (is_migrated_copy_name(original, sibling) and not is_link_or_reparse(sibling)
+                and sibling.is_file() and sha256_file(sibling) == digest):
+            return sibling
+    return None
 
 
 def ensure_safe_zip_member(name: str, info: zipfile.ZipInfo) -> PurePosixPath:

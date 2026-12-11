@@ -191,6 +191,13 @@ def _write_jsonl_records(path: Path, records: list[dict[str, Any]]) -> tuple[dic
     return spans, pos
 
 
+def _snapshot_tree_meta(root: Path) -> dict[Path, tuple[int, int, str]]:
+    return {
+        path.relative_to(root): (path.stat().st_ino, path.stat().st_mtime_ns, cm.sha256_file(path))
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
 def build_synthetic_windows_codex(root: Path) -> dict[str, Any]:
     """Create a realistic Windows-sourced Codex tree with 10 projects, zst, chains, subagents & secrets."""
     codex_home = root / "source_codex"
@@ -600,6 +607,104 @@ def _seed_existing_target_server(target_root: Path) -> dict[str, Any]:
     (target_codex / "memories").mkdir(parents=True)
     (target_codex / "memories" / "MEMORY.md").write_text("Pre-existing server memory.\n", encoding="utf-8")
     return {"target_codex": target_codex, "server_tid": server_tid}
+
+
+def _import_agent_script_then_increment(tmp_path, monkeypatch, *, existing_script):
+    monkeypatch.chdir(tmp_path)
+    source = _seed_existing_target_server(tmp_path / "source")["target_codex"]
+    script = Path("lab/scripts/process.py")
+    source_asset = tmp_path / "source/.agents/skills" / script
+    source_asset.parent.mkdir(parents=True)
+    source_asset.write_bytes(b"# source script\n")
+    target = tmp_path / "target"
+    agents = target / ".agents/skills"
+    (agents / script).parent.mkdir(parents=True)
+    (agents / script).write_bytes(existing_script)
+    destination = dict(target_codex_home=target / ".codex", target_agents_skills_dir=agents,
+                       project_root=target / "projects")
+    first = Path("first.zip")
+    cm.export_codex(output_path=first, codex_home=source, agents_skills_dir=tmp_path / "source/.agents/skills")
+    initial = cm.import_codex(bundle_path=first, apply=True, **destination)
+    source_asset.unlink()
+    (source / "memories/addition.md").write_bytes(b"incremental note\n")
+    incremental = tmp_path / "incremental.zip"
+    cm.export_codex(output_path=incremental, codex_home=source, agents_skills_dir=tmp_path / "source/.agents/skills")
+    update = cm.import_codex(bundle_path=incremental, apply=True, **destination)
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    return target, script, initial, Path(update["backup_dir"]), tmp_path / first
+
+
+def _migrate_result(*args):
+    out, err = StringIO(), StringIO()
+    rc = sai_main(["migrate", "codex", *map(str, args)], stdout=out, stderr=err)
+    return rc, json.loads(out.getvalue() or err.getvalue())
+
+
+def test_restore_reused_agent_after_relative_import_and_bundle_move(tmp_path, monkeypatch):
+    target, script, initial, backup, original = _import_agent_script_then_increment(
+        tmp_path, monkeypatch, existing_script=b"# source script\n")
+    assert initial["conflict_renames"] == []
+    archive = original.rename(tmp_path / "archived.zip")
+    current = target / ".agents/skills" / script
+    current.write_bytes(b"# edited after both imports\n")
+    before = _snapshot_tree_meta(target)
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", tmp_path / "restored")
+    assert rc == 0, restored
+    assert restored["restored_agents_skills_dir"], "the reused script was omitted from the isolated copy"
+    assert (Path(restored["restored_agents_skills_dir"]) / script).read_bytes() == current.read_bytes()
+    assert _snapshot_tree_meta(target) == before
+
+    # An older v2 journal did not persist a manifest for identical assets.
+    for path, expected in ((Path(initial["backup_dir"]) / "journal.json", {script.as_posix(): script.as_posix()}),
+                           (backup / "journal.json", {})):
+        journal = json.loads(path.read_bytes())
+        assert journal["schema"] == "sai-codex-migration-journal/v2"
+        assert journal.pop("agent_files") == expected
+        path.write_text(json.dumps(journal), encoding="utf-8")
+    empty = tmp_path / "legacy"
+    empty.mkdir()
+    before = _snapshot_tree_meta(target)
+    rc, failure = _migrate_result("rollback", backup, "--restore-to", empty)
+    assert rc != 0 and failure["error"]["code"] == "incomplete_agent_file_evidence"
+    assert not list(empty.iterdir()) and _snapshot_tree_meta(target) == before
+    # This old writer recorded neither a write nor the path of the identical
+    # file. An edited file at the original name alone cannot prove ownership.
+    rc, failure = _migrate_result("rollback", backup, "--restore-to", empty, "--bundle", archive)
+    assert rc != 0 and failure["error"]["code"] == "incomplete_agent_file_evidence"
+    assert not list(empty.iterdir()) and _snapshot_tree_meta(target) == before
+    current.write_bytes(b"# source script\n")
+    before = _snapshot_tree_meta(target)
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", empty, "--bundle", archive)
+    assert rc == 0, restored
+    assert (Path(restored["restored_agents_skills_dir"]) / script).read_bytes() == current.read_bytes()
+    assert _snapshot_tree_meta(target) == before
+
+
+def test_verify_edited_conflict_renamed_agent_uses_its_actual_import_path(tmp_path, monkeypatch):
+    target, script, initial, backup, bundle = _import_agent_script_then_increment(
+        tmp_path, monkeypatch, existing_script=b"# unrelated local script\n")
+    rename, = initial["conflict_renames"]
+    agents = target / ".agents/skills"
+    actual = Path(rename["saved_as"])
+    assert Path(rename["original"]) == agents / script and actual != agents / script
+    actual.write_bytes(b"# user edited the imported copy\n")
+    isolated = tmp_path / "restored"
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", isolated)
+    assert rc == 0, restored
+    isolated_agents = Path(restored["restored_agents_skills_dir"])
+    imported = isolated_agents / actual.relative_to(agents)
+    assert imported.read_bytes() == actual.read_bytes()
+    target.rename(tmp_path / "offline-original")
+    verify = ("verify", "--codex-home", isolated / "codex", "--bundle", bundle)
+    rc, report = _migrate_result(*verify)
+    assert rc == 0 and report["bundle_check"]["missing_assets"] == 0, report
+    assert report["bundle_check"]["modified_agent_assets"] == 1
+    imported.unlink()
+    # Even byte-identical content at the original name cannot replace the assigned copy.
+    (isolated_agents / script).write_bytes(b"# source script\n")
+    rc, report = _migrate_result(*verify)
+    assert rc != 0 and report["bundle_check"]["missing_assets"] == 1, report
 
 
 def _make_local_ssh_runner(remote_home: Path, fail_chunk_once: str | None = None, abort_after_chunks: int | None = None):
@@ -1407,20 +1512,36 @@ def test_mid_write_interruption_direct_rollback_and_retry_rollback_zero_orphans(
     assert len(list((srv_b["target_codex"] / "sessions").rglob("*.jsonl"))) == 1  # only original server thread!
 
 
-def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mapped_skill", [False, True], ids=["separate-roots", "project-in-imported-skill"])
+def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(tmp_path: Path, mapped_skill: bool) -> None:
     """Repro 4: updated source thread must never be misclassified as identical; --update-existing safely fast-forwards."""
     fx = build_synthetic_windows_codex(tmp_path / "src")
     target_home = tmp_path / "server_home"
-    target_codex = target_home / ".codex"
+    target_codex = _seed_existing_target_server(target_home)["target_codex"]
     project_root = target_home / "research" / "projects"
+    agents = target_home / ".agents" / "skills"
+    package = agents / "lab-pipeline"
+    helper = Path("scripts/process.py")
+    source_helper = fx["agents_skills"] / "lab-pipeline" / helper
+    source_helper.parent.mkdir()
+    source_helper.write_bytes(b"# imported research helper\n")
+    # Reuse an identical file and preserve an import under a conflict filename.
+    package.mkdir(parents=True)
+    (package / helper).parent.mkdir()
+    (package / helper).write_bytes(source_helper.read_bytes())
+    defaults = "defaults.txt"
+    (source_helper.parent.parent / defaults).write_bytes(b"imported defaults")
+    (package / defaults).write_bytes(b"unrelated local defaults")
+    maps = [rf"D:\Projects\EnzymeDesign={package}"] if mapped_skill else []
+    destination = dict(target_codex_home=target_codex, target_agents_skills_dir=agents,
+                       project_root=project_root, provider="sai", map_specs=maps)
 
     bundle_v1 = tmp_path / "v1.zip"
     cm.export_codex(output_path=bundle_v1, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
-    cm.import_codex(
-        bundle_path=bundle_v1, apply=True, target_codex_home=target_codex,
-        target_agents_skills_dir=target_home / ".agents" / "skills",
-        project_root=project_root, provider="sai",
-    )
+    initial = cm.import_codex(bundle_path=bundle_v1, apply=True, **destination)
+    assert json.loads((Path(initial["backup_dir"]) / "journal.json").read_bytes())["schema"] == "sai-codex-migration-journal/v2"
+    renamed, = [Path(item["saved_as"]).relative_to(package) for item in initial["conflict_renames"]
+                if item["original"] == str(package / defaults)]
 
     # Source adds a brand-new turn to t1_owner's active segment (t1_seg2)
     src_seg2 = next((fx["codex_home"] / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
@@ -1455,11 +1576,7 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
     cm.export_codex(output_path=bundle_v2, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
 
     # Default re-import MUST detect real divergence (not skip as identical) and keep target DB consistent
-    re_default = cm.import_codex(
-        bundle_path=bundle_v2, apply=True, target_codex_home=target_codex,
-        target_agents_skills_dir=target_home / ".agents" / "skills",
-        project_root=project_root, provider="sai",
-    )
+    re_default = cm.import_codex(bundle_path=bundle_v2, apply=True, **destination)
     assert re_default["has_conflicts"] is True
     assert len(re_default["thread_conflicts"]) == 1
     conflict = re_default["thread_conflicts"][0]
@@ -1471,17 +1588,68 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
     assert ver_before_ff["ok"] is True, ver_before_ff["issues"]
 
     # Re-import WITH --update-existing safely fast-forwards the new turn & offsets!
-    re_ff = cm.import_codex(
-        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
-        target_agents_skills_dir=target_home / ".agents" / "skills",
-        project_root=project_root, provider="sai",
-    )
+    re_ff = cm.import_codex(bundle_path=bundle_v2, apply=True, update_existing=True, **destination)
     assert re_ff["thread_conflicts"] == []
     assert re_ff["threads_updated"] == [fx["t1_owner"]]
     dst_seg2 = next((target_codex / "sessions").rglob(f"*{fx['t1_seg2']}.jsonl"))
     assert "New turn on Windows PC" in dst_seg2.read_text(encoding="utf-8")
     ver_after_ff = cm.verify_codex(target_codex_home=target_codex, target_agents_skills_dir=target_home / ".agents" / "skills", project_root=project_root, bundle_path=bundle_v2)
     assert ver_after_ff["ok"] is True, ver_after_ff["issues"]
+
+    # The incremental journal did not create the first import's indexes or Agent skill.
+    with (project_root / "POI_ISO" / "DATA-LOCATIONS.md").open("a", encoding="utf-8") as index:
+        index.write("\nUser note about the original data location.\n")
+    catalog = json.loads((project_root / "catalog.json").read_bytes())
+    workspaces = {item["name"]: Path(item["cloud_workspace"]) for item in catalog["projects"]}
+    assert workspaces["EnzymeDesign"] == (package if mapped_skill else project_root / "EnzymeDesign")
+    indexes = {name: (ws / "DATA-LOCATIONS.md").read_bytes() for name, ws in workspaces.items()}
+    assert len(indexes) == 10
+    (package / "SKILL.md").write_bytes(b"# Lab Pipeline Skill\nUpdated locally after import.\n")
+    assets = {rel: (package / rel).read_bytes() for rel in [Path("SKILL.md"), helper, renamed]}
+    unmanaged = (
+        agents / ".system" / "host-only" / "SKILL.md",
+        package / "personal-notes.md",
+        project_root / "unrelated-project" / "working-notes.txt",
+        workspaces["EnzymeDesign"] / "raw-measurements.bin",
+    )
+    for path in unmanaged:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"local only")
+    before = _snapshot_tree_meta(target_home)
+    isolated = tmp_path / "incremental-recovery"
+    out, err = StringIO(), StringIO()
+    rc = sai_main(["migrate", "codex", "rollback", re_ff["backup_dir"], "--restore-to", str(isolated)],
+                  stdout=out, stderr=err)
+    assert rc == 0, out.getvalue() + err.getvalue()
+    result = json.loads(out.getvalue())
+    assert result["ok"] and not result["live_target_modified"]
+    assert _snapshot_tree_meta(target_home) == before
+
+    moved = target_home.rename(tmp_path / "offline-original")
+    try:
+        out, err = StringIO(), StringIO()
+        rc = sai_main(["migrate", "codex", "verify", "--codex-home", str(isolated / "codex"),
+                       "--bundle", str(bundle_v1)], stdout=out, stderr=err)
+        assert rc == 0, out.getvalue() + err.getvalue()
+        verified = json.loads(out.getvalue())
+        assert verified["ok"] and verified["cold_cutover_copy"] and not verified["issues"]
+        assert verified["counts"]["total_threads"] == 13 and verified["catalog"]["projects"] == 10
+        assert not any(count for field, count in verified["bundle_check"].items() if field.startswith("missing_"))
+        assert verified["bundle_check"]["modified_agent_assets"] == 1
+        iso_package = Path(result["restored_agents_skills_dir"]) / "lab-pipeline"
+        for name, contents in indexes.items():
+            restored_ws = iso_package if mapped_skill and name == "EnzymeDesign" else isolated / "projects" / name
+            assert (restored_ws / "DATA-LOCATIONS.md").read_bytes() == contents
+        for rel, contents in assets.items():
+            assert (iso_package / rel).read_bytes() == contents
+        assert not (iso_package / defaults).exists()
+        assert not (iso_package.parent / ".system").exists()
+        assert not (isolated / "projects/unrelated-project").exists()
+        assert not list(isolated.rglob("personal-notes.md"))
+        assert not list(isolated.rglob("raw-measurements.bin"))
+        assert "New turn on Windows PC" not in (isolated / "codex" / dst_seg2.relative_to(target_codex)).read_text(encoding="utf-8")
+    finally:
+        moved.rename(target_home)
 
     # Rollback of the fast-forward update cleanly restores v1 state!
     rb_ff = cm.rollback_migration(Path(re_ff["backup_dir"]))
@@ -1491,11 +1659,7 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
     # Diverged edit on target must STILL be rejected as conflict even with --update-existing!
     with dst_seg2.open("ab") as fh:
         fh.write(b'{"timestamp":"2026-12-10T00:00:00Z","ordinal":8,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Diverged server edit"}]}}\n')
-    re_div = cm.import_codex(
-        bundle_path=bundle_v2, apply=True, update_existing=True, target_codex_home=target_codex,
-        target_agents_skills_dir=target_home / ".agents" / "skills",
-        project_root=project_root, provider="sai",
-    )
+    re_div = cm.import_codex(bundle_path=bundle_v2, apply=True, update_existing=True, **destination)
     assert len(re_div["thread_conflicts"]) == 1
     assert re_div["thread_conflicts"][0]["can_fast_forward"] is False
     assert "Diverged server edit" in dst_seg2.read_text(encoding="utf-8")
@@ -2497,14 +2661,6 @@ def test_late_post_scan_rollout_writer_never_unlinks_rollout_and_isolated_restor
     tc_b.commit()
     tc_b.close()
 
-    def _snapshot_tree_meta(root: Path, *, exclude: set[Path] = frozenset()) -> dict[str, tuple[int, int, str]]:
-        snap: dict[str, tuple[int, int, str]] = {}
-        for p in sorted(root.rglob("*")):
-            if p.is_file() and not cm.is_windows_path(str(p)) and p.resolve() not in exclude:
-                st = p.stat()
-                snap[str(p.relative_to(root))] = (st.st_ino, st.st_size, cm.sha256_file(p))
-        return snap
-
     # Start a live writer holding SpatialRNA rollout + session_index.jsonl open across --restore-to!
     iso_writer_script = (
         "import json, sys\n"
@@ -2627,6 +2783,8 @@ def test_isolated_restore_to_wal_zero_source_write_umask0002_permissions_and_det
     from sai_cli.codex_migrate import journal as jrnl_mod
 
     fx = build_synthetic_windows_codex(tmp_path / "src")
+    imported_script = Path("lab-pipeline/check.sh")
+    (fx["agents_skills"] / imported_script).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     bundle = tmp_path / "bundle.zip"
     cm.export_codex(output_path=bundle, codex_home=fx["codex_home"], agents_skills_dir=fx["agents_skills"])
 
@@ -2722,6 +2880,9 @@ def test_isolated_restore_to_wal_zero_source_write_umask0002_permissions_and_det
             provider="sai",
         )
         assert app_clean["ok"] is True
+        # Keep this imported executable across rollback through a subsequent user edit.
+        (agents_clean / imported_script).write_text("#!/bin/sh\necho updated\n", encoding="utf-8")
+        (agents_clean / imported_script).chmod(0o700)
 
         # Modify PEmeta (external mapped) and SpatialRNA (under proj_clean), then cleanly close DBs in WAL mode
         pemeta_tid = fx["proj_thread_ids"]["PEmeta"]
@@ -2782,7 +2943,10 @@ def test_isolated_restore_to_wal_zero_source_write_umask0002_permissions_and_det
         assert stat.S_IMODE((iso_codex_clean / "memories" / "private_notes.md").stat().st_mode) == 0o600
         assert stat.S_IMODE((iso_codex_clean / "attachments" / "keep-note.txt").stat().st_mode) == 0o600
         assert stat.S_IMODE((iso_codex_clean / "skills" / "local_exec" / "run.sh").stat().st_mode) == 0o700
-        assert stat.S_IMODE((iso_clean / "agents_skills" / "local_agent_exec" / "check.sh").stat().st_mode) == 0o700
+        assert not (iso_clean / "agents_skills/local_agent_exec/check.sh").exists()
+        restored_script = iso_clean / "agents_skills" / imported_script
+        assert restored_script.read_bytes() == (agents_clean / imported_script).read_bytes()
+        assert stat.S_IMODE(restored_script.stat().st_mode) == 0o700
         assert stat.S_IMODE((iso_codex_clean / "state_5.sqlite").stat().st_mode) == 0o600
         assert stat.S_IMODE((iso_clean / "restore-report.json").stat().st_mode) == 0o600
         assert stat.S_IMODE((iso_clean / "projects" / "catalog.json").stat().st_mode) == 0o600
