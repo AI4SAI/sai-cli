@@ -348,8 +348,8 @@ def verify_codex(
             and agents_dst == cold_cutover["source_agents_skills_dir"]
         ):
             agents_dst = cold_cutover["restored_agents_skills_dir"]
-    elif cold_cutover is not None and cold_cutover.get("restored_agents_skills_dir") is not None:
-        agents_dst = cold_cutover["restored_agents_skills_dir"]
+    elif cold_cutover is not None:
+        agents_dst = cold_cutover["restored_agents_skills_dir"] or codex_dst.parent / "agents_skills"
     else:
         agents_dst = default_agents_skills_dir().expanduser()
 
@@ -381,27 +381,23 @@ def verify_codex(
                 continue
         return None
 
+    project_mappings: list[tuple[Path, Path]] = []
+    if cold_cutover is not None:
+        project_mappings.extend(cold_cutover["extra_mappings"])
+        for scope in ("codex_home", "project_root", "agents_skills_dir"):
+            source, restored = cold_cutover[f"source_{scope}"], cold_cutover[f"restored_{scope}"]
+            if source is not None and restored is not None:
+                project_mappings.append((source, restored))
+        project_mappings.sort(key=lambda pair: len(pair[0].parts), reverse=True)
+
     def _resolve_managed_project_path(raw_path: str) -> tuple[Path, bool]:
         """Return (path_to_check, is_external_cutover_path) without ever falling back to moved source dirs."""
         p = Path(raw_path).expanduser()
         if cold_cutover is None:
             return p, False
-        src_codex, iso_codex = cold_cutover["source_codex_home"], cold_cutover["restored_codex_home"]
-        try:
-            return iso_codex / p.relative_to(src_codex), False
-        except ValueError:
-            pass
-        src_proj, iso_proj = cold_cutover.get("source_project_root"), cold_cutover.get("restored_project_root")
-        if src_proj is not None and iso_proj is not None:
-            try:
-                return iso_proj / p.relative_to(src_proj), False
-            except ValueError:
-                pass
-        for src_ext, iso_ext in cold_cutover.get("extra_mappings", []):
-            try:
-                return iso_ext / p.relative_to(src_ext), False
-            except ValueError:
-                pass
+        for source, restored in project_mappings:
+            if p.is_relative_to(source):
+                return restored / p.relative_to(source), False
         return p, True
 
     issues: list[str] = []

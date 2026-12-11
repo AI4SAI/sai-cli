@@ -191,6 +191,13 @@ def _write_jsonl_records(path: Path, records: list[dict[str, Any]]) -> tuple[dic
     return spans, pos
 
 
+def _snapshot_tree_meta(root: Path) -> dict[Path, tuple[int, int, str]]:
+    return {
+        path.relative_to(root): (path.stat().st_ino, path.stat().st_mtime_ns, cm.sha256_file(path))
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
 def build_synthetic_windows_codex(root: Path) -> dict[str, Any]:
     """Create a realistic Windows-sourced Codex tree with 10 projects, zst, chains, subagents & secrets."""
     codex_home = root / "source_codex"
@@ -1411,7 +1418,7 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
     """Repro 4: updated source thread must never be misclassified as identical; --update-existing safely fast-forwards."""
     fx = build_synthetic_windows_codex(tmp_path / "src")
     target_home = tmp_path / "server_home"
-    target_codex = target_home / ".codex"
+    target_codex = _seed_existing_target_server(target_home)["target_codex"]
     project_root = target_home / "research" / "projects"
 
     bundle_v1 = tmp_path / "v1.zip"
@@ -1482,6 +1489,41 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
     assert "New turn on Windows PC" in dst_seg2.read_text(encoding="utf-8")
     ver_after_ff = cm.verify_codex(target_codex_home=target_codex, target_agents_skills_dir=target_home / ".agents" / "skills", project_root=project_root, bundle_path=bundle_v2)
     assert ver_after_ff["ok"] is True, ver_after_ff["issues"]
+
+    # The incremental journal did not create the first import's indexes or Agent skill.
+    with (project_root / "POI_ISO" / "DATA-LOCATIONS.md").open("a", encoding="utf-8") as index:
+        index.write("\nUser note about the original data location.\n")
+    indexes = {path.relative_to(project_root): path.read_bytes() for path in project_root.rglob("DATA-LOCATIONS.md")}
+    assert len(indexes) == 10
+    skill = Path("lab-pipeline/SKILL.md")
+    skill_bytes = (target_home / ".agents" / "skills" / skill).read_bytes()
+    raw_data = project_root / "POI_ISO" / "raw-measurements.bin"
+    raw_data.write_bytes(b"research data owned by the external workspace")
+    before = _snapshot_tree_meta(target_home)
+    isolated = tmp_path / "incremental-recovery"
+    out, err = StringIO(), StringIO()
+    rc = sai_main(["migrate", "codex", "rollback", re_ff["backup_dir"], "--restore-to", str(isolated)],
+                  stdout=out, stderr=err)
+    assert rc == 0, out.getvalue() + err.getvalue()
+    result = json.loads(out.getvalue())
+    assert result["ok"] and not result["live_target_modified"]
+    assert _snapshot_tree_meta(target_home) == before
+
+    moved = target_home.rename(tmp_path / "offline-original")
+    try:
+        out, err = StringIO(), StringIO()
+        rc = sai_main(["migrate", "codex", "verify", "--codex-home", str(isolated / "codex")], stdout=out, stderr=err)
+        assert rc == 0, out.getvalue() + err.getvalue()
+        verified = json.loads(out.getvalue())
+        assert verified["ok"] and verified["cold_cutover_copy"] and not verified["issues"]
+        assert verified["counts"]["total_threads"] == 13 and verified["catalog"]["projects"] == 10
+        for rel, contents in indexes.items():
+            assert (isolated / "projects" / rel).read_bytes() == contents
+        assert (Path(result["restored_agents_skills_dir"]) / skill).read_bytes() == skill_bytes
+        assert not list(isolated.rglob(raw_data.name))
+        assert "New turn on Windows PC" not in (isolated / "codex" / dst_seg2.relative_to(target_codex)).read_text(encoding="utf-8")
+    finally:
+        moved.rename(target_home)
 
     # Rollback of the fast-forward update cleanly restores v1 state!
     rb_ff = cm.rollback_migration(Path(re_ff["backup_dir"]))
@@ -2496,14 +2538,6 @@ def test_late_post_scan_rollout_writer_never_unlinks_rollout_and_isolated_restor
     tc_b.execute("UPDATE threads SET title = 'Renamed PEmeta on live target' WHERE id = ?", (pemeta_tid,))
     tc_b.commit()
     tc_b.close()
-
-    def _snapshot_tree_meta(root: Path, *, exclude: set[Path] = frozenset()) -> dict[str, tuple[int, int, str]]:
-        snap: dict[str, tuple[int, int, str]] = {}
-        for p in sorted(root.rglob("*")):
-            if p.is_file() and not cm.is_windows_path(str(p)) and p.resolve() not in exclude:
-                st = p.stat()
-                snap[str(p.relative_to(root))] = (st.st_ino, st.st_size, cm.sha256_file(p))
-        return snap
 
     # Start a live writer holding SpatialRNA rollout + session_index.jsonl open across --restore-to!
     iso_writer_script = (

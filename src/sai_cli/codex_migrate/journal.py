@@ -1381,6 +1381,7 @@ def _copy_dir_readonly(
     *,
     staging_root: Path,
     skip_top_names: set[str] | None = None,
+    skip_roots: set[Path] | None = None,
     snapshot_dbs: bool = False,
 ) -> int:
     """Strictly read-only OS-level copy of src_root into dst_root with explicit 0700/0600(0700) modes."""
@@ -1398,7 +1399,7 @@ def _copy_dir_readonly(
             if rel_dir == Path(".") and dname in skip_names:
                 continue
             cand = cur / dname
-            if is_link_or_reparse(cand):
+            if (skip_roots and cand in skip_roots) or is_link_or_reparse(cand):
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -1406,10 +1407,10 @@ def _copy_dir_readonly(
         for fname in filenames:
             if rel_dir == Path(".") and fname in skip_names:
                 continue
-            if fname.endswith(("-wal", "-shm", "-journal")):
+            if snapshot_dbs and fname.endswith(("-wal", "-shm", "-journal")):
                 continue
             src_f = cur / fname
-            if is_link_or_reparse(src_f) or not src_f.is_file():
+            if (skip_roots and src_f in skip_roots) or is_link_or_reparse(src_f) or not src_f.is_file():
                 continue
             dst_f = dst_root / rel_dir / fname
             db_kind = classify_sqlite_db(fname) if snapshot_dbs else None
@@ -1532,12 +1533,12 @@ def _rollback_to_isolated_copy(
     live_codex = Path(journal["target_codex_home"]).expanduser().resolve()
     live_home = live_codex.parent
     live_agents = (
-        Path(journal["target_agents_skills_dir"]).expanduser().resolve()
+        assert_path_within_roots(Path(journal["target_agents_skills_dir"]), allowed_roots)
         if isinstance(journal.get("target_agents_skills_dir"), str) and journal.get("target_agents_skills_dir")
         else None
     )
     live_proj = (
-        Path(journal["project_root"]).expanduser().resolve()
+        assert_path_within_roots(Path(journal["project_root"]), allowed_roots)
         if isinstance(journal.get("project_root"), str) and journal.get("project_root")
         else None
     )
@@ -1625,6 +1626,9 @@ def _build_isolated_copy_rollback(
     root_pairs.sort(key=lambda pair: len(pair[0].parts), reverse=True)
 
     iso_allowed = [restore_root]
+    destinations = dict(root_pairs)
+    iso_agents = destinations.get(live_agents, iso_agents)
+    iso_proj = destinations.get(live_proj, iso_proj)
 
     def _map_to_iso(raw_path: str | None, *, allow_unmapped: bool = False) -> str | None:
         if not raw_path:
@@ -1643,47 +1647,58 @@ def _build_isolated_copy_rollback(
     ensure_private_dir(restore_root)
     ensure_private_dir(staging_root)
     try:
-        copied_bytes = _copy_dir_readonly(
+        copied_bytes = 0
+        snapshot_roots = set(allowed_roots)
+        project_dirs = {live_proj} if live_proj is not None else set()
+        non_codex_files = {Path(f["path"]) for f in data["files"] if f.get("path")}
+        if data["catalog"].get("path"):
+            non_codex_files.add(Path(data["catalog"]["path"]))
+
+        # Snapshot the catalog before selecting its indexes. An incremental
+        # journal only contains files it changed and omits earlier imports.
+        if live_proj is not None and (live_proj / "catalog.json").is_file():
+            src_catalog = assert_path_within_roots(live_proj / "catalog.json", allowed_roots)
+            dst_catalog = iso_proj / "catalog.json"
+            copied_bytes += _copy_file_stable_private(src_catalog, dst_catalog)
+            non_codex_files.discard(src_catalog)
+            projects = json.loads(dst_catalog.read_text(encoding="utf-8")).get("projects", [])
+            for project in projects:
+                workspace = Path(project["cloud_workspace"])
+                project_dirs.add(workspace)
+                project_dirs.update(Path(p) for p in project.get("target_roots", []))
+                project_dirs.update(Path(dataset["path"]) for dataset in project.get("datasets", [])
+                                    if dataset.get("path"))
+                if any(workspace.is_relative_to(root) for root in allowed_roots):
+                    non_codex_files.add(workspace / "DATA-LOCATIONS.md")
+        snapshot_roots.update(project_dirs)
+
+        copied_bytes += _copy_dir_readonly(
             live_codex,
             iso_codex,
             staging_root=staging_root,
             skip_top_names={"migration-backups", ".sai-migrate.lock"},
+            skip_roots=snapshot_roots,
             snapshot_dbs=True,
         )
 
-        # Copy live agents_skills if referenced
-        agents_copied = False
-        if live_agents is not None and live_agents.is_dir():
-            needs_agents = any(
-                Path(f["path"]).expanduser().resolve().is_relative_to(live_agents)
-                for f in data["files"]
-                if f.get("path")
-            )
-            if needs_agents:
+        if live_agents is not None and live_agents != live_codex and live_agents.is_dir():
+            # A shared project/skills root can also contain research data.
+            # At that root only individual skill packages are recursive.
+            skill_roots = [live_agents]
+            if any(path.is_relative_to(live_agents) for path in project_dirs):
+                skill_roots = [p for p in live_agents.iterdir() if p not in snapshot_roots
+                               and not is_link_or_reparse(p) and (p / "SKILL.md").is_file()]
+            for skill_root in skill_roots:
                 copied_bytes += _copy_dir_readonly(
-                    live_agents, iso_agents, staging_root=staging_root, snapshot_dbs=False
+                    skill_root, iso_agents / skill_root.relative_to(live_agents),
+                    staging_root=staging_root, skip_roots=snapshot_roots,
                 )
-                agents_copied = True
-
-        # For project_root and any extra roots, copy ONLY journal-tracked files (never TB-scale user datasets!)
-        proj_copied = False
-        non_codex_files: list[Path] = []
-        for fentry in data["files"]:
-            if fentry.get("path"):
-                non_codex_files.append(Path(fentry["path"]).expanduser().resolve())
-        if data["catalog"] and data["catalog"].get("path"):
-            non_codex_files.append(Path(data["catalog"]["path"]).expanduser().resolve())
+        agents_copied = iso_agents.is_dir()
         for src_f in non_codex_files:
-            if src_f.is_relative_to(live_codex) or (live_agents is not None and src_f.is_relative_to(live_agents)):
-                continue
-            if not src_f.is_file() or is_link_or_reparse(src_f):
-                continue
-            mapped_str = _map_to_iso(str(src_f))
-            if mapped_str:
-                dst_f = Path(mapped_str)
+            src_f = assert_path_within_roots(src_f, allowed_roots)
+            dst_f = Path(_map_to_iso(str(src_f)))
+            if src_f.is_file() and not dst_f.exists():
                 copied_bytes += _copy_file_stable_private(src_f, dst_f)
-                if live_proj is not None and src_f.is_relative_to(live_proj):
-                    proj_copied = True
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
 
@@ -1757,13 +1772,11 @@ def _build_isolated_copy_rollback(
                 threads_to_remove=threads_to_remove,
             )
             stables_post = set(table_names(state_conn))
-            managed_proj_pairs = [(lr, ir) for lr, ir in root_pairs if ir not in {iso_codex, iso_agents}]
-
             def _record_preserved_managed_dir(raw_dir: str | None) -> None:
                 if not raw_dir:
                     return
                 rp_p = Path(raw_dir).expanduser()
-                for lr, ir in managed_proj_pairs:
+                for lr, ir in root_pairs:
                     try:
                         rel = rp_p.relative_to(lr)
                     except ValueError:
@@ -1917,8 +1930,6 @@ def _build_isolated_copy_rollback(
     for pdir in preserved_managed_dirs:
         pdir_res = assert_path_within_roots(pdir, iso_allowed)
         ensure_private_dir(pdir_res)
-        if pdir_res == iso_proj or pdir_res.is_relative_to(iso_proj):
-            proj_copied = True
 
     iso_ver = _verify_isolated_copy_internal(
         restore_root=restore_root,
@@ -1938,7 +1949,7 @@ def _build_isolated_copy_rollback(
         "source_agents_skills_dir": str(live_agents) if live_agents is not None else None,
         "restored_agents_skills_dir": str(iso_agents) if agents_copied else None,
         "source_project_root": str(live_proj) if live_proj is not None else None,
-        "restored_project_root": str(iso_proj) if proj_copied and iso_proj.is_dir() else None,
+        "restored_project_root": str(iso_proj) if iso_proj.is_dir() else None,
         "catalog_existed_before": bool(cat_meta.get("existed_before", False)) if cat_meta else False,
         "extra_mappings": [
             {"source": str(lr), "restored": str(ir)}
@@ -1961,7 +1972,7 @@ def _build_isolated_copy_rollback(
         "restore_to": str(restore_root),
         "restored_codex_home": str(iso_codex),
         "restored_agents_skills_dir": str(iso_agents) if agents_copied else None,
-        "restored_project_root": str(iso_proj) if proj_copied and iso_proj.is_dir() else None,
+        "restored_project_root": cold_cutover_mapping["restored_project_root"],
         "cold_cutover_mapping": cold_cutover_mapping,
         "isolated_verification": iso_ver,
         "rolled_back_threads": removed_threads,
