@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import ContractError
+from .job_resource_evidence import job_resource_evidence
 
 
 ACCOUNT_VERIFICATION_PATH = "/portal/#/portal/account/identity-assurance"
@@ -69,6 +70,8 @@ RUNNING_ESTIMATE_ITEM_FIELDS = (
     "start_time",
     "elapsed_seconds",
     "resources",
+    "physical_gpu_hours",
+    "resource_calculation",
     "gross_cny",
     "cash_before_credit_cny",
     "currency",
@@ -719,6 +722,7 @@ class RunningEstimateItem:
             "start_time": _timestamp_text(payload, "start_time", request_id=request_id, nullable=True),
             "elapsed_seconds": _nullable_int(payload, "elapsed_seconds", request_id=request_id),
             "resources": _running_estimate_resources(payload.get("resources"), request_id=request_id),
+            **job_resource_evidence(payload, request_id),
             "gross_cny": _decimal_text(payload, "gross_cny", request_id=request_id, nullable=True, money=True),
             "cash_before_credit_cny": _decimal_text(
                 payload,
@@ -780,7 +784,7 @@ class RunningEstimateItem:
         return cls(values=values)
 
     def as_dict(self) -> dict[str, Any]:
-        return {key: self.values[key] for key in RUNNING_ESTIMATE_ITEM_FIELDS}
+        return {key: self.values[key] for key in RUNNING_ESTIMATE_ITEM_FIELDS if key in self.values}
 
 
 @dataclass(frozen=True)

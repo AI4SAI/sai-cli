@@ -4,6 +4,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import ContractError
+from .job_resource_evidence import job_resource_evidence
 from .managed_runs import ManagedReadResult, _boolean, _integer, _object, _text, _time, _token
 from .render import _line, format_decimal
 from .run_cost import cost_fields, cost_lines
@@ -60,6 +61,7 @@ class JobCharges(ManagedReadResult):
                 item[key] = _text(row, key, request_id)
             item['slurm_job_id_raw'] = _text(row, 'slurm_job_id_raw', request_id, nullable=True)
             item['resource_count'] = _integer(row, 'resource_count', request_id)
+            item.update(job_resource_evidence(row, request_id))
             item.update(cost_fields(row, request_id))
             if calendar_zone is not None:
                 if item['settled_at'] is None:
