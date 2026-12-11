@@ -132,6 +132,18 @@ class JobQuery:
             workspace_key=workspace,
         )
 
+    def scope_parameters(self) -> dict[str, str | None]:
+        params = {
+            "site_id": self.site_id,
+            "cluster_id": self.cluster_id,
+            "scope_type": _SCOPES[self.scope],
+            "slurm_account_id": self.account_id,
+            "slurm_account_name": self.account_name,
+        }
+        if self.workspace_key is not None:
+            params["workspace_key"] = self.workspace_key
+        return params
+
     def parameters(
         self,
         *,
@@ -142,11 +154,7 @@ class JobQuery:
             raise ConfigError("detail queries cannot disable the limit contract")
         query = self.validated(detail=detail)
         params: dict[str, str | int | None] = {
-            "site_id": query.site_id,
-            "cluster_id": query.cluster_id,
-            "scope_type": _SCOPES[query.scope],
-            "slurm_account_id": query.account_id,
-            "slurm_account_name": query.account_name,
+            **query.scope_parameters(),
             "states": ",".join(query.states) or None,
             "source_preference": "live",
         }
@@ -155,8 +163,6 @@ class JobQuery:
             params["limit"] = query.limit
         elif not detail:
             params["partition"] = query.partition
-        if query.workspace_key is not None:
-            params["workspace_key"] = query.workspace_key
         return params
 
     def capability_request(
@@ -415,6 +421,11 @@ class PortalClient:
                                        account_id=request.account_id, workspace_key=request.workspace_key,
                                        job_id=identifier, request_id=response.request_id)
         return result
+
+    def job_observation(self, operation: str, job_id: str, query: JobQuery, **selectors: object) -> dict:
+        from .job_observation_reads import read_observation
+
+        return read_observation(self._central_get, operation, job_id, query, **selectors)
 
     def _central_get(self, path: str, *, query: dict[str, str | int | None]) -> JsonResponse:
         """Read a central resource without obtaining or forwarding a site grant."""

@@ -372,7 +372,16 @@ def build_parser(*, parser_class: type[argparse.ArgumentParser] = argparse.Argum
                requirements=({"when": "job_id is supplied", "scopes": ["sai.compute.read"]},),
                notes=("Non-final estimates; omit job_id for the scoped list. No client-side pricing.",))
 
+    from .job_observation_cli import observation_parsers
+    for command_parser in observation_parsers(job_commands):
+        _add_connection_arguments(command_parser, suppress_defaults=True)
+        _add_account_scope_arguments(command_parser)
+        _add_format_argument(command_parser)
+        _operation(command_parser, source="portal", scopes=("sai.compute.read",), cluster=True,
+                   notes=("Read one authorized scheduler job through the Portal resource API.",))
+
     charges_parser = job_commands.add_parser("charges", help="read settled job charges from Portal")
+    charges_parser.set_defaults(_portal_job_read=_read_charge_command)
     charges_parser.add_argument("job_key", nargs="?", help="exact record key returned by the list")
     _add_connection_arguments(charges_parser, suppress_defaults=True)
     _add_account_scope_arguments(charges_parser)
@@ -798,11 +807,30 @@ def _job_query(args: argparse.Namespace, *, settings: Settings) -> JobQuery:
         cluster_id=getattr(args, "cluster", None) or settings.cluster_id,
         account_name=args.account,
         account_id=args.account_id,
-        states=clean_states(args.states),
+        states=clean_states(getattr(args, "states", None)),
         partition=getattr(args, "partition", None),
         limit=getattr(args, "limit", 100),
         workspace_key=workspace,
     )
+
+
+def _read_charge_command(args, *, client, settings, site_label) -> str:
+    from .client import JobQuery
+    from .managed_runs import clean_tasks_workspace
+    from .job_charges import render_job_charges
+    if args.cluster is not None:
+        raise ConfigError("settled charges use the recorded site; --cluster is not supported")
+    if args.job_key is not None and args.limit is not None:
+        raise ConfigError("an exact charge key does not accept --limit")
+    workspace = clean_tasks_workspace(args.workspace_key) if args.workspace_key is not None else None
+    query = JobQuery(site_id=settings.site_id,
+        scope=args.scope or (workspace.split(":", 1)[0] + "-account" if workspace else "self"),
+        account_name=args.account, account_id=args.account_id, workspace_key=workspace,
+        limit=args.limit if args.limit is not None else 20)
+    result = client.job_charges(query, job_key=args.job_key, job_id=args.job_id,
+        start_date=args.start_date, end_date=args.end_date, cursor=args.cursor)
+    return render_json(result.as_dict()) if args.format == "json" else render_job_charges(
+        result, detail=args.job_key is not None, site_label=site_label() if args.job_key is None else None)
 
 
 def _emit_error(error: SaiCliError, *, output_format: str, stderr: TextIO) -> None:
@@ -811,7 +839,8 @@ def _emit_error(error: SaiCliError, *, output_format: str, stderr: TextIO) -> No
         return
     from .managed_runs import terminal_log
     suffix = f" (request {error.request_id})" if error.request_id else ""
-    stderr.write(terminal_log(f"ERROR [{error.code}]: {error.message}{suffix}") + "\n")
+    status = f"HTTP {error.http_status} " if error.http_status is not None else ""
+    stderr.write(terminal_log(f"ERROR [{error.code}]: {status}{error.message}{suffix}") + "\n")
 
 
 def _load_ui_console() -> type:
@@ -981,7 +1010,8 @@ def main(
         from .client import PortalClient
         from .transport import JsonTransport
 
-        native_jobs = args.command == "jobs" and args.jobs_command != "charges"
+        portal_job_read = getattr(args, "_portal_job_read", None)
+        native_jobs = args.command == "jobs" and portal_job_read is None
         native_quota = args.command == "storage" and args.storage_command == "native-quota"
         metadata = None
         if settings.require_site_capability and (native_jobs or native_quota):
@@ -1209,23 +1239,8 @@ def main(
             output.write(render_json(result.as_dict()) if output_format == "json" else
                          render(result, **({} if args.runs_command == "read" else {"site_label": site_label()})))
             return 0
-        if args.command == "jobs" and args.jobs_command == "charges":
-            from .client import JobQuery
-            from .managed_runs import clean_tasks_workspace
-            from .job_charges import render_job_charges
-            if args.cluster is not None:
-                raise ConfigError("settled charges use the recorded site; --cluster is not supported")
-            if args.job_key is not None and args.limit is not None:
-                raise ConfigError("an exact charge key does not accept --limit")
-            workspace = clean_tasks_workspace(args.workspace_key) if args.workspace_key is not None else None
-            query = JobQuery(site_id=settings.site_id,
-                scope=args.scope or (workspace.split(":", 1)[0] + "-account" if workspace else "self"),
-                account_name=args.account, account_id=args.account_id, workspace_key=workspace,
-                limit=args.limit if args.limit is not None else 20)
-            result = client.job_charges(query, job_key=args.job_key, job_id=args.job_id,
-                start_date=args.start_date, end_date=args.end_date, cursor=args.cursor)
-            output.write(render_json(result.as_dict()) if output_format == "json" else render_job_charges(
-                result, detail=args.job_key is not None, site_label=site_label() if args.job_key is None else None))
+        if portal_job_read is not None:
+            output.write(portal_job_read(args, client=client, settings=settings, site_label=site_label))
             return 0
         query = _job_query(args, settings=settings)
 
@@ -1271,6 +1286,7 @@ def main(
     except SaiCliError as exc:
         missing_session = isinstance(exc, AuthenticationError) and exc.code == "credentials_unavailable"
         missing_scope = isinstance(exc, ForbiddenError) and exc.code == "identity_scope_denied"
+        preserve_reason = getattr(args, "_preserve_resource_error", False) and exc.http_status is not None
         if missing_session and settings is not None and not settings.use_cache and not env.get("SAI_TOKEN"):
             exc.code = "device_session_disabled"
             exc.message = "Device session storage is disabled; omit --no-cache to use device login."
@@ -1291,13 +1307,13 @@ def main(
             operation = describe(parser, path)
             if operation["detailed"] and operation["operations"][0]["required_scopes"]:
                 required = authorization_scopes(parser, path)
-                if exc.code == "identity_scope_denied":
+                if missing_scope and not preserve_reason:
                     exc.message = "Permission is missing"
                 if exc.code == "identity_scope_denied" or not set(required) <= set(settings.oidc_scope.split()):
                     exc.recovery_command = ("auth", "login", "--for", *path)
         from .render import prepare_error_recovery
         recovery_args = None if settings is not None and settings.managed_login_node else args
-        prepare_error_recovery(exc, recovery_args)
+        prepare_error_recovery(exc, recovery_args, append_to_message=output_format != "json" or not preserve_reason)
         if (args.command == "status" and output_format in {"table", "tui"}
                 and isinstance(exc, AuthenticationError) and exc.code == "credentials_unavailable"
                 and exc.recovery_argv[:3] == ("sai", "auth", "login")):
