@@ -32,11 +32,13 @@ from .common import (
     matching_migrated_copy,
     open_sqlite_readonly,
     parse_rollout_ids,
+    sha256_file,
     table_columns,
     table_names,
 )
 from .export import export_codex, walk_safe_files
 from .importer import import_codex, rollback_migration
+from . import journal
 from .rollout import decode_segment_header
 from .transfer import (
     SshRunner,
@@ -175,6 +177,27 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
                             issues.append(f"Segment {sid} history_base offset is not valid JSON")
 
 
+def _agent_asset_status(root: Path, rel: str, expected_hash: str, actual_files: dict[str, list[str]] | None) -> str:
+    if actual_files is None:
+        # Old detached reports have no per-bundle paths. Only matching bytes prove the copy.
+        original = assert_path_within_roots(root / assert_safe_rel_path(rel), [root])
+        if original.is_file() and sha256_file(original) == expected_hash:
+            return "matched"
+        return "matched" if matching_migrated_copy(original, expected_hash) else "missing"
+
+    candidates = actual_files.get(rel, [])
+    if not isinstance(candidates, list) or not all(isinstance(item, str) for item in candidates):
+        raise MigrationError("Invalid Agent file paths in the restore report", code="invalid_journal")
+    status = "missing"
+    for actual in candidates:
+        path = assert_path_within_roots(root / assert_safe_rel_path(actual), [root])
+        if path.is_file():
+            if sha256_file(path) == expected_hash:
+                return "matched"
+            status = "modified"
+    return status
+
+
 def _verify_against_bundle(
     *,
     bundle_path: Path,
@@ -185,6 +208,7 @@ def _verify_against_bundle(
     target_pids: set[str],
     target_edges: set[tuple[str, str]],
     seg_files: dict[str, Path],
+    cold_cutover: dict[str, Any] | None,
     issues: list[str],
 ) -> dict[str, int]:
     bpath = bundle_path.expanduser()
@@ -194,13 +218,24 @@ def _verify_against_bundle(
         "missing_databases": 0, "missing_threads": 0, "missing_projects": 0,
         "missing_spawn_edges": 0, "missing_segments": 0, "missing_turns": 0,
         "missing_projections": 0, "missing_db_memories": 0, "missing_goals": 0,
-        "missing_assets": 0,
+        "missing_assets": 0, "modified_agent_assets": 0,
     }
     with zipfile.ZipFile(bpath, "r") as zf:
         for info in zf.infolist():
             ensure_safe_zip_member(info.filename, info)
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         bundle_dbs: dict[str, str] = manifest.get("databases", {})
+        actual_files = None
+        if any(item["scope"] == "agents_skills" for item in manifest.get("files", [])):
+            digest = sha256_file(bpath)
+            if cold_cutover is None:
+                by_bundle = journal.agent_file_evidence(codex_dst, agents_dst, bundle_paths=(bpath,), only_digest=digest)
+                actual_files = by_bundle.get(digest)
+            elif "agent_files_by_bundle" in cold_cutover:
+                by_bundle = cold_cutover["agent_files_by_bundle"]
+                if not isinstance(by_bundle, dict) or not isinstance(by_bundle.get(digest, {}), dict):
+                    raise MigrationError("Invalid Agent file map in the restore report", code="invalid_journal")
+                actual_files = by_bundle.get(digest, {})
 
         with tempfile.TemporaryDirectory(prefix="sai-codex-verify-") as tmpdir:
             tdir = Path(tmpdir)
@@ -273,14 +308,16 @@ def _verify_against_bundle(
                 continue
             if scope == "codex" and (rel in {"session_index.jsonl", "history.jsonl"} or classify_sqlite_db(Path(rel).name)):
                 continue
-            dst_f = (codex_dst / rel) if scope == "codex" else (agents_dst / rel)
-            if not dst_f.is_file():
-                if scope == "agents_skills":
-                    checked = assert_path_within_roots(dst_f.absolute(), [agents_dst.absolute()])
-                    if matching_migrated_copy(checked, fmeta["sha256"]) is not None:
-                        continue
-                missing["missing_assets"] += 1
-                issues.append(f"Migrated asset missing on target: {rel}")
+            if scope == "agents_skills":
+                status = _agent_asset_status(agents_dst.absolute(), rel, fmeta["sha256"], actual_files)
+                if status == "modified":
+                    missing["modified_agent_assets"] += 1
+                if status != "missing":
+                    continue
+            elif (codex_dst / rel).is_file():
+                continue
+            missing["missing_assets"] += 1
+            issues.append(f"Migrated asset missing on target: {rel}")
     return missing
 
 
@@ -329,6 +366,7 @@ def _load_cold_cutover_mapping(codex_dst: Path) -> dict[str, Any] | None:
         "catalog_existed_before": bool(mapping.get("catalog_existed_before", False)),
         "preserved_projects": [str(x) for x in report.get("preserved_projects", []) if isinstance(x, str)],
         "extra_mappings": extras,
+        **({"agent_files_by_bundle": mapping["agent_files_by_bundle"]} if "agent_files_by_bundle" in mapping else {}),
     }
 
 
@@ -345,19 +383,14 @@ def verify_codex(
         raise MigrationError(f"Target Codex home does not exist: {codex_dst}", code="target_not_found")
 
     cold_cutover = _load_cold_cutover_mapping(codex_dst)
-    if target_agents_skills_dir is not None:
-        agents_dst = target_agents_skills_dir.expanduser()
-        if (
-            cold_cutover is not None
-            and cold_cutover.get("source_agents_skills_dir") is not None
-            and cold_cutover.get("restored_agents_skills_dir") is not None
-            and agents_dst == cold_cutover["source_agents_skills_dir"]
-        ):
-            agents_dst = cold_cutover["restored_agents_skills_dir"]
-    elif cold_cutover is not None:
+    if cold_cutover is not None:
         agents_dst = cold_cutover["restored_agents_skills_dir"] or codex_dst.parent / "agents_skills"
+        if target_agents_skills_dir is not None and target_agents_skills_dir.expanduser().absolute() not in (
+            cold_cutover["source_agents_skills_dir"], agents_dst.absolute(),
+        ):
+            raise MigrationError("The skills directory does not match the isolated restore report", code="invalid_argument")
     else:
-        agents_dst = default_agents_skills_dir().expanduser()
+        agents_dst = (target_agents_skills_dir or default_agents_skills_dir()).expanduser()
 
     target_home = codex_dst.parent if target_codex_home else Path.home()
     if project_root is not None:
@@ -553,7 +586,7 @@ def verify_codex(
         _verify_against_bundle(
             bundle_path=bundle_path, codex_dst=codex_dst, agents_dst=agents_dst, dbs=dbs,
             target_tids=target_tids, target_pids=target_pids, target_edges=target_edges,
-            seg_files=seg_files, issues=issues,
+            seg_files=seg_files, cold_cutover=cold_cutover, issues=issues,
         )
         if bundle_path is not None
         else None
@@ -702,6 +735,9 @@ def format_human_summary(result: dict[str, Any]) -> str:
             f"  Catalog:   {'OK' if result.get('catalog', {}).get('ok') else 'ISSUES'} ({result.get('catalog', {}).get('projects', 0)} projects)",
             *(f"  ISSUE:     {issue}" for issue in result.get("issues", [])),
         ])
+        modified = (result.get("bundle_check") or {}).get("modified_agent_assets", 0)
+        if modified:
+            lines.append(f"  Agent files modified since import: {modified}")
     elif action == "rollback":
         if result.get("status") == "deferred_source_changed":
             lines.extend([
@@ -803,6 +839,8 @@ def add_codex_subparsers(subparsers: Any, *, include_json_flag: bool = True) -> 
         "--restore-to",
         help="build a verified rolled-back copy inside a fresh empty isolated directory without modifying live CODEX_HOME (safe when target may still be active; requires extra disk space and offline cutover)",
     )
+    p_rb.add_argument("--bundle", dest="bundle_paths", action="append", default=[], metavar="PATH",
+                      help="locate a previous import bundle for --restore-to (repeatable)")
 
     p_run = _add("run", "one-command end-to-end export, parallel upload, remote import, and verify")
     p_run.add_argument("--target", required=True, help="SSH target (e.g. sai or user@host)")
@@ -843,7 +881,11 @@ def execute_action(action: str, args: argparse.Namespace, *, progress_stream: An
     if action == "verify":
         return verify_codex(target_codex_home=_opt(args.codex_home), target_agents_skills_dir=_opt(args.agents_skills), project_root=_opt(args.project_root), bundle_path=_opt(args.bundle))
     if action == "rollback":
-        return rollback_migration(Path(args.backup_dir), restore_to=_opt(getattr(args, "restore_to", None)))
+        restore_to = _opt(getattr(args, "restore_to", None))
+        paths = tuple(Path(p) for p in getattr(args, "bundle_paths", ()))
+        if paths and restore_to is None:
+            raise MigrationError("rollback --bundle requires --restore-to", code="invalid_argument")
+        return rollback_migration(Path(args.backup_dir), restore_to=restore_to, bundle_paths=paths)
     if action == "run":
         return run_end_to_end(target=args.target, apply=bool(args.apply), codex_home=_opt(args.codex_home), agents_skills_dir=_opt(args.agents_skills), output_bundle=_opt(args.output), remote_dir=args.remote_dir, remote_codex_home=args.remote_codex_home, project_root=args.project_root, provider=args.provider or None, map_specs=args.maps, dataset_specs=args.datasets, cloud_drive=args.cloud_drive, device_label=args.device_label, jobs=args.jobs, chunk_bytes=args.chunk_mb * 1048576, ssh_opts=args.ssh_opt, update_existing=bool(getattr(args, "update_existing", False)), progress_stream=progress_stream)
     if action == "export-standalone":

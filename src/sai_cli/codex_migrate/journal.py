@@ -13,6 +13,7 @@ import stat
 import subprocess
 import time
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from .common import (
     copy_file_private_readonly,
     ensure_private_dir,
     is_link_or_reparse,
+    is_migrated_copy_name,
     matching_migrated_copy,
     normalize_match_path,
     private_file_mode,
@@ -105,6 +107,12 @@ def next_journal_seq(codex_dst: Path) -> int:
     return max_seq + 1
 
 
+def _is_committed_import(journal: dict[str, Any]) -> bool:
+    return journal.get("status") == "completed" or (
+        journal.get("status") == "deferred_target_active" and journal.get("deferred_from_status") in {None, "completed"}
+    )
+
+
 def _completed_imports(codex_dst: Path) -> list[dict[str, Any]]:
     """Read committed imports for this target in migration order."""
     backups_root = codex_dst / "migration-backups"
@@ -124,10 +132,7 @@ def _completed_imports(codex_dst: Path) -> list[dict[str, Any]]:
             continue
         if journal.get("schema") != JOURNAL_SCHEMA:
             continue
-        st = journal.get("status")
-        if st != "completed" and not (
-            st == "deferred_target_active" and journal.get("deferred_from_status") in {None, "completed"}
-        ):
+        if not _is_committed_import(journal):
             continue
         raw_home = journal.get("target_codex_home")
         if not isinstance(raw_home, str) or not raw_home:
@@ -159,51 +164,109 @@ def load_migrated_thread_baselines(codex_dst: Path) -> dict[str, dict[str, Any]]
     return baselines
 
 
-def _imported_agent_files(codex_home: Path, skills_root: Path) -> set[Path]:
-    """Recover the exact external assets owned by completed imports into this root."""
-    paths: set[Path] = set()
-    bundles: set[tuple[Path, str]] = set()
-    for journal in _completed_imports(codex_home):
-        recorded_root = journal.get("target_agents_skills_dir")
-        if not isinstance(recorded_root, str) or Path(recorded_root) != skills_root:
-            continue
-        for entry in journal.get("written_files", []):
-            path = Path(entry["path"])
-            if path.is_relative_to(skills_root) and not (entry.get("owner_project_id") or entry.get("owner_thread_id")):
-                paths.add(path)
-        if journal.get("bundle_path") and journal.get("bundle_sha256"):
-            bundles.add((Path(journal["bundle_path"]), journal["bundle_sha256"]))
-
-    # v2 did not record a write for an already-identical asset. Only the
-    # original manifest and matching file bytes can identify that case.
-    for bundle, digest in bundles:
+def _legacy_agent_manifests(journals: list[dict[str, Any]], bundle_paths: Sequence[Path]) -> dict[str, dict[str, str]]:
+    """Only a matching original archive establishes the full set omitted by older v2 writers."""
+    needed = {j["bundle_sha256"] for j in journals}
+    manifests: dict[str, dict[str, str]] = {}
+    candidates = [*bundle_paths, *(Path(j["bundle_path"]) for j in journals if j.get("bundle_path"))]
+    for bundle in dict.fromkeys(candidates):
+        if not needed:
+            break
         if not bundle.is_file() or is_link_or_reparse(bundle):
             continue
         try:
             with bundle.open("rb") as stream:
+                digest = sha256_stream(stream)
+                if digest not in needed:
+                    continue
                 with zipfile.ZipFile(stream) as archive:
                     manifest = json.loads(archive.read("manifest.json"))
                 if manifest["schema"] != BUNDLE_SCHEMA:
                     continue
-                unrecorded = [item for item in manifest["files"] if item["scope"] == "agents_skills"
-                              and skills_root / item["rel_path"] not in paths]
-                if not unrecorded:
-                    continue
-                stream.seek(0)
-                if sha256_stream(stream) != digest:
-                    continue
+                manifests[digest] = {assert_safe_rel_path(item["rel_path"]).as_posix(): item["sha256"]
+                                     for item in manifest["files"] if item["scope"] == "agents_skills"}
+                needed.remove(digest)
         except (OSError, zipfile.BadZipFile, KeyError, TypeError, ValueError):
             continue
-        for item in unrecorded:
-            rel = assert_safe_rel_path(item["rel_path"])
-            if rel.parts[0] == ".system":
+    if needed:
+        raise MigrationError("Incomplete legacy Agent file inventory. Supply the original ZIP(s) with "
+                             f"--bundle for SHA-256: {', '.join(sorted(needed))}", code="incomplete_agent_file_evidence")
+    return manifests
+
+
+def agent_file_evidence(
+    codex_home: Path, skills_root: Path, *, bundle_paths: Sequence[Path] = (), only_digest: str | None = None,
+    selected_journal: dict[str, Any] | None = None,
+) -> dict[str, dict[str, list[str]]]:
+    """Map original bundle members to the actual targets selected by imports in this scope."""
+    journals = _completed_imports(codex_home)
+    if (selected_journal and _is_committed_import(selected_journal)
+            and not any(j.get("backup_id") == selected_journal.get("backup_id") for j in journals)):
+        journals.append(selected_journal)
+    scoped = [j for j in journals if j.get("target_agents_skills_dir") and
+              Path(j["target_agents_skills_dir"]) == skills_root]
+    if only_digest is None and any(not j.get("bundle_sha256") for j in scoped):
+        raise MigrationError("A legacy Agent import has no source bundle digest to verify",
+                             code="incomplete_agent_file_evidence")
+    selected = [j for j in scoped if only_digest is None or j["bundle_sha256"] == only_digest]
+    known_empty = {j["bundle_sha256"] for j in selected if j.get("agent_files") == {}}
+    legacy = [j for j in selected if "agent_files" not in j and j["bundle_sha256"] not in known_empty]
+    manifests = _legacy_agent_manifests(legacy, bundle_paths)
+    written: dict[str, list[tuple[dict[str, Any], Path]]] = collections.defaultdict(list)
+    if legacy:
+        for j in scoped:
+            for record in j.get("written_files", []):
+                actual = Path(record["path"])
+                if actual.is_relative_to(skills_root) and not (record.get("owner_project_id") or record.get("owner_thread_id")):
+                    written[record["sha256_after"]].append((j, actual.relative_to(skills_root)))
+
+    evidence: dict[str, dict[str, list[str]]] = {}
+    for j in selected:
+        digest = j["bundle_sha256"]
+        members = evidence.setdefault(digest, {})
+        if "agent_files" in j:
+            if not isinstance(j["agent_files"], dict):
+                raise MigrationError("Invalid managed Agent file inventory", code="invalid_journal")
+            for name, actual in j["agent_files"].items():
+                if not isinstance(name, str) or not isinstance(actual, str):
+                    raise MigrationError("Invalid managed Agent file path", code="invalid_journal")
+                source = assert_safe_rel_path(name)
+                target = assert_safe_rel_path(actual)
+                if source != target and not is_migrated_copy_name(Path(source), Path(target)):
+                    raise MigrationError("Invalid target in the managed Agent file inventory", code="invalid_journal")
+                locations = members.setdefault(source.as_posix(), [])
+                if target.as_posix() not in locations:
+                    locations.append(target.as_posix())
+            continue
+
+        if digest in known_empty:
+            continue
+        for name, expected in manifests[digest].items():
+            source = Path(name)
+            if source.parts[0] == ".system":
                 continue
-            path = assert_path_within_roots(skills_root / rel, [skills_root])
-            if path.is_file() and sha256_file(path) == item["sha256"]:
-                paths.add(path)
-            elif saved := matching_migrated_copy(path, item["sha256"]):
-                paths.add(saved)
-    return paths
+            locations = members.setdefault(name, [])
+            records = [(owner, p) for owner, p in written[expected] if p == source or
+                       (is_migrated_copy_name(source, p) and p.as_posix() not in manifests[digest])]
+            matches = [p for owner, p in records if owner is j]
+            if not matches:
+                original = assert_path_within_roots(skills_root / source, [skills_root])
+                if original.is_file() and sha256_file(original) == expected:
+                    matches = [source]
+                elif saved := matching_migrated_copy(original, expected):
+                    matches = [saved.relative_to(skills_root)]
+                else:
+                    matches = [p for _, p in records]
+            for path in matches:
+                if path.as_posix() not in locations:
+                    locations.append(path.as_posix())
+    if only_digest is None:
+        for digest, members in evidence.items():
+            for name, locations in members.items():
+                if not locations:
+                    raise MigrationError(f"Cannot establish the imported location of {name!r} for {digest}",
+                                         code="incomplete_agent_file_evidence")
+    return evidence
 
 
 def _validated_backup_file(bdir: Path, rel_path: str) -> Path:
@@ -1584,6 +1647,7 @@ def _rollback_to_isolated_copy(
     journal: dict[str, Any],
     allowed_roots: list[Path],
     restore_to: Path,
+    bundle_paths: Sequence[Path],
 ) -> dict[str, Any]:
     """Build a verified rolled-back copy inside restore_to with strictly ZERO mutations to live CODEX_HOME."""
     live_codex = Path(journal["target_codex_home"]).expanduser().resolve()
@@ -1607,10 +1671,13 @@ def _rollback_to_isolated_copy(
     restore_root = _validate_isolated_restore_root(restore_to, all_live_roots)
     existed_before_restore = restore_root.exists()
     try:
+        agent_files = (agent_file_evidence(live_codex, live_agents, bundle_paths=bundle_paths, selected_journal=journal)
+                       if live_agents is not None else {})
         return _build_isolated_copy_rollback(
             bdir=bdir,
             journal=journal,
             allowed_roots=allowed_roots,
+            agent_files=agent_files,
             restore_root=restore_root,
             live_codex=live_codex,
             live_home=live_home,
@@ -1655,6 +1722,7 @@ def _build_isolated_copy_rollback(
     bdir: Path,
     journal: dict[str, Any],
     allowed_roots: list[Path],
+    agent_files: dict[str, dict[str, list[str]]],
     restore_root: Path,
     live_codex: Path,
     live_home: Path,
@@ -1738,7 +1806,8 @@ def _build_isolated_copy_rollback(
         )
 
         if live_agents is not None:
-            non_codex_files.update(_imported_agent_files(live_codex, live_agents))
+            non_codex_files.update(live_agents / actual for members in agent_files.values()
+                                   for locations in members.values() for actual in locations)
         for src_f in non_codex_files:
             src_f = assert_path_within_roots(src_f, allowed_roots)
             dst_f = Path(_map_to_iso(str(src_f)))
@@ -1989,6 +2058,7 @@ def _build_isolated_copy_rollback(
         )
 
     cold_cutover_mapping = {
+        "agent_files_by_bundle": agent_files,
         "source_home": str(live_home),
         "source_codex_home": str(live_codex),
         "restored_codex_home": str(iso_codex),
@@ -2046,7 +2116,8 @@ def _build_isolated_copy_rollback(
     return result
 
 
-def rollback_migration(backup_dir: Path, *, restore_to: Path | None = None) -> dict[str, Any]:
+def rollback_migration(backup_dir: Path, *, restore_to: Path | None = None,
+                       bundle_paths: Sequence[Path] = ()) -> dict[str, Any]:
     """Offline in-place rollback (stop Codex first) or zero-mutation isolated-copy recovery (--restore-to)."""
     bdir = backup_dir.expanduser().resolve()
     if is_link_or_reparse(bdir):
@@ -2061,8 +2132,10 @@ def rollback_migration(backup_dir: Path, *, restore_to: Path | None = None) -> d
     allowed_roots = _validated_allowed_roots(bdir, journal)
     if restore_to is not None:
         return _rollback_to_isolated_copy(
-            bdir=bdir, journal=journal, allowed_roots=allowed_roots, restore_to=restore_to
+            bdir=bdir, journal=journal, allowed_roots=allowed_roots, restore_to=restore_to, bundle_paths=bundle_paths,
         )
+    if bundle_paths:
+        raise MigrationError("--bundle is only supported with --restore-to", code="invalid_arguments")
     codex_home = Path(journal["target_codex_home"]).expanduser().resolve()
     with acquire_migration_lock(codex_home / ".sai-migrate.lock"):
         return _execute_rollback_locked(bdir, journal_path, journal, allowed_roots)

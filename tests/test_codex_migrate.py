@@ -609,6 +609,104 @@ def _seed_existing_target_server(target_root: Path) -> dict[str, Any]:
     return {"target_codex": target_codex, "server_tid": server_tid}
 
 
+def _import_agent_script_then_increment(tmp_path, monkeypatch, *, existing_script):
+    monkeypatch.chdir(tmp_path)
+    source = _seed_existing_target_server(tmp_path / "source")["target_codex"]
+    script = Path("lab/scripts/process.py")
+    source_asset = tmp_path / "source/.agents/skills" / script
+    source_asset.parent.mkdir(parents=True)
+    source_asset.write_bytes(b"# source script\n")
+    target = tmp_path / "target"
+    agents = target / ".agents/skills"
+    (agents / script).parent.mkdir(parents=True)
+    (agents / script).write_bytes(existing_script)
+    destination = dict(target_codex_home=target / ".codex", target_agents_skills_dir=agents,
+                       project_root=target / "projects")
+    first = Path("first.zip")
+    cm.export_codex(output_path=first, codex_home=source, agents_skills_dir=tmp_path / "source/.agents/skills")
+    initial = cm.import_codex(bundle_path=first, apply=True, **destination)
+    source_asset.unlink()
+    (source / "memories/addition.md").write_bytes(b"incremental note\n")
+    incremental = tmp_path / "incremental.zip"
+    cm.export_codex(output_path=incremental, codex_home=source, agents_skills_dir=tmp_path / "source/.agents/skills")
+    update = cm.import_codex(bundle_path=incremental, apply=True, **destination)
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    return target, script, initial, Path(update["backup_dir"]), tmp_path / first
+
+
+def _migrate_result(*args):
+    out, err = StringIO(), StringIO()
+    rc = sai_main(["migrate", "codex", *map(str, args)], stdout=out, stderr=err)
+    return rc, json.loads(out.getvalue() or err.getvalue())
+
+
+def test_restore_reused_agent_after_relative_import_and_bundle_move(tmp_path, monkeypatch):
+    target, script, initial, backup, original = _import_agent_script_then_increment(
+        tmp_path, monkeypatch, existing_script=b"# source script\n")
+    assert initial["conflict_renames"] == []
+    archive = original.rename(tmp_path / "archived.zip")
+    current = target / ".agents/skills" / script
+    current.write_bytes(b"# edited after both imports\n")
+    before = _snapshot_tree_meta(target)
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", tmp_path / "restored")
+    assert rc == 0, restored
+    assert restored["restored_agents_skills_dir"], "the reused script was omitted from the isolated copy"
+    assert (Path(restored["restored_agents_skills_dir"]) / script).read_bytes() == current.read_bytes()
+    assert _snapshot_tree_meta(target) == before
+
+    # An older v2 journal did not persist a manifest for identical assets.
+    for path, expected in ((Path(initial["backup_dir"]) / "journal.json", {script.as_posix(): script.as_posix()}),
+                           (backup / "journal.json", {})):
+        journal = json.loads(path.read_bytes())
+        assert journal["schema"] == "sai-codex-migration-journal/v2"
+        assert journal.pop("agent_files") == expected
+        path.write_text(json.dumps(journal), encoding="utf-8")
+    empty = tmp_path / "legacy"
+    empty.mkdir()
+    before = _snapshot_tree_meta(target)
+    rc, failure = _migrate_result("rollback", backup, "--restore-to", empty)
+    assert rc != 0 and failure["error"]["code"] == "incomplete_agent_file_evidence"
+    assert not list(empty.iterdir()) and _snapshot_tree_meta(target) == before
+    # This old writer recorded neither a write nor the path of the identical
+    # file. An edited file at the original name alone cannot prove ownership.
+    rc, failure = _migrate_result("rollback", backup, "--restore-to", empty, "--bundle", archive)
+    assert rc != 0 and failure["error"]["code"] == "incomplete_agent_file_evidence"
+    assert not list(empty.iterdir()) and _snapshot_tree_meta(target) == before
+    current.write_bytes(b"# source script\n")
+    before = _snapshot_tree_meta(target)
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", empty, "--bundle", archive)
+    assert rc == 0, restored
+    assert (Path(restored["restored_agents_skills_dir"]) / script).read_bytes() == current.read_bytes()
+    assert _snapshot_tree_meta(target) == before
+
+
+def test_verify_edited_conflict_renamed_agent_uses_its_actual_import_path(tmp_path, monkeypatch):
+    target, script, initial, backup, bundle = _import_agent_script_then_increment(
+        tmp_path, monkeypatch, existing_script=b"# unrelated local script\n")
+    rename, = initial["conflict_renames"]
+    agents = target / ".agents/skills"
+    actual = Path(rename["saved_as"])
+    assert Path(rename["original"]) == agents / script and actual != agents / script
+    actual.write_bytes(b"# user edited the imported copy\n")
+    isolated = tmp_path / "restored"
+    rc, restored = _migrate_result("rollback", backup, "--restore-to", isolated)
+    assert rc == 0, restored
+    isolated_agents = Path(restored["restored_agents_skills_dir"])
+    imported = isolated_agents / actual.relative_to(agents)
+    assert imported.read_bytes() == actual.read_bytes()
+    target.rename(tmp_path / "offline-original")
+    verify = ("verify", "--codex-home", isolated / "codex", "--bundle", bundle)
+    rc, report = _migrate_result(*verify)
+    assert rc == 0 and report["bundle_check"]["missing_assets"] == 0, report
+    assert report["bundle_check"]["modified_agent_assets"] == 1
+    imported.unlink()
+    # Even byte-identical content at the original name cannot replace the assigned copy.
+    (isolated_agents / script).write_bytes(b"# source script\n")
+    rc, report = _migrate_result(*verify)
+    assert rc != 0 and report["bundle_check"]["missing_assets"] == 1, report
+
+
 def _make_local_ssh_runner(remote_home: Path, fail_chunk_once: str | None = None, abort_after_chunks: int | None = None):
     """Execute the exact remote shell commands emitted by upload_bundle/run_end_to_end locally."""
     state = {"chunks_seen": 0, "failed_once": False}
@@ -1536,7 +1634,8 @@ def test_repeat_import_with_new_source_turn_detects_conflict_and_fast_forwards(t
         verified = json.loads(out.getvalue())
         assert verified["ok"] and verified["cold_cutover_copy"] and not verified["issues"]
         assert verified["counts"]["total_threads"] == 13 and verified["catalog"]["projects"] == 10
-        assert not any(verified["bundle_check"].values())
+        assert not any(count for field, count in verified["bundle_check"].items() if field.startswith("missing_"))
+        assert verified["bundle_check"]["modified_agent_assets"] == 1
         iso_package = Path(result["restored_agents_skills_dir"]) / "lab-pipeline"
         for name, contents in indexes.items():
             restored_ws = iso_package if mapped_skill and name == "EnzymeDesign" else isolated / "projects" / name

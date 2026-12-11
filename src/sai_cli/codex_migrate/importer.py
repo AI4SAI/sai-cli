@@ -1167,6 +1167,30 @@ def _append_jsonl_index_file(dst_file: Path, append_lines: Sequence[bytes]) -> N
 # ---------------------------------------------------------------------------
 
 
+def _asset_destination(original: Path, src: Path, digest: str, reserved: set[Path]) -> tuple[Path, str | None]:
+    if not original.is_file():
+        return original, "asset"
+    if original.stat().st_size == 0 and src.stat().st_size > 0:
+        return original, "overwrite_empty"
+    if sha256_file(original) == digest:
+        return original, None
+    sibling = matching_migrated_copy(original, digest)
+    if sibling is not None and sibling not in reserved:
+        return sibling, None
+
+    # The same bundle must choose the same name in preview, apply and replay.
+    stem = f"{original.stem}.migrated-{digest[:16]}"
+    candidate = original.with_name(f"{stem}{original.suffix}")
+    index = 1
+    while candidate in reserved or os.path.lexists(candidate):
+        if (candidate not in reserved and not is_link_or_reparse(candidate)
+                and candidate.is_file() and sha256_file(candidate) == digest):
+            return candidate, None
+        index += 1
+        candidate = original.with_name(f"{stem}-{index}{original.suffix}")
+    return candidate, "conflict_preserved"
+
+
 def _plan_non_db_writes(
     *,
     manifest: dict[str, Any],
@@ -1175,14 +1199,14 @@ def _plan_non_db_writes(
     agents_dst: Path,
     converted: dict[str, ConvertedSegment],
     analysis: dict[str, Any],
-    stamp: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Path, Path, bool]], list[dict[str, str]], int]:
-    """Return (planned_new_files, planned_ff_rollouts, aux_jsonl_pairs, conflict_renames, skipped_identical)."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Path, Path, bool]], list[dict[str, str]], int, dict[str, str]]:
+    """Plan file mutations and retain the external Agent paths selected by this import."""
     planned_new: list[dict[str, Any]] = []
     planned_ff: list[dict[str, Any]] = []
     aux_pairs: list[tuple[Path, Path, bool]] = []
     conflict_renames: list[dict[str, str]] = []
     skipped_identical = 0
+    agent_files: dict[str, str] = {}
 
     ff_tids: set[str] = analysis["fast_forward_tids"]
     conflicted_tids: set[str] = analysis["conflicted_tids"]
@@ -1216,40 +1240,37 @@ def _plan_non_db_writes(
                 "existed_before": False, "sha256_after": sha256_file(conv.converted_path),
             })
 
-    for fmeta in manifest.get("files", []):
+    roots = {"codex": codex_dst, "agents_skills": agents_dst}
+    files = manifest.get("files", [])
+    reserved = {roots[item["scope"]] / item["rel_path"] for item in files}
+    reserved.update(parent for path in list(reserved) for parent in path.parents)
+    for fmeta in files:
         scope, rel = fmeta["scope"], fmeta["rel_path"]
         if scope == "codex" and (rel.startswith(("sessions/", "archived_sessions/")) or classify_sqlite_db(Path(rel).name)):
             continue
         src_f = extract_dir / fmeta["archive_path"]
-        dst_f = (codex_dst / rel) if scope == "codex" else (agents_dst / rel)
+        dst_f = roots[scope] / rel
         if scope == "codex" and rel in {"session_index.jsonl", "history.jsonl"}:
             aux_pairs.append((src_f, dst_f, rel == "session_index.jsonl"))
-        elif not dst_f.is_file():
-            planned_new.append({
-                "src": src_f, "dst": dst_f, "kind": "asset",
-                "owner_thread_id": None, "owner_project_id": None,
-                "existed_before": False, "sha256_after": fmeta["sha256"],
-            })
-        elif dst_f.stat().st_size == 0 and src_f.stat().st_size > 0:
-            planned_new.append({
-                "src": src_f, "dst": dst_f, "kind": "overwrite_empty",
-                "owner_thread_id": None, "owner_project_id": None,
-                "existed_before": True, "sha256_after": fmeta["sha256"],
-            })
-        elif sha256_file(dst_f) == fmeta["sha256"]:
+            continue
+        if scope == "agents_skills":
+            assert_path_within_roots(dst_f, [agents_dst])
+        selected, kind = _asset_destination(dst_f, src_f, fmeta["sha256"], reserved)
+        if scope == "agents_skills":
+            agent_files[rel] = selected.relative_to(agents_dst).as_posix()
+        if kind is None:
             skipped_identical += 1
-        elif matching_migrated_copy(dst_f, fmeta["sha256"]) is not None:
-            skipped_identical += 1
-        else:
-            alt = dst_f.with_name(f"{dst_f.stem}.migrated-{stamp}{dst_f.suffix}")
-            planned_new.append({
-                "src": src_f, "dst": alt, "kind": "conflict_preserved",
-                "owner_thread_id": None, "owner_project_id": None,
-                "existed_before": False, "sha256_after": fmeta["sha256"],
-            })
-            conflict_renames.append({"original": str(dst_f), "saved_as": str(alt)})
+            continue
+        if kind == "conflict_preserved":
+            conflict_renames.append({"original": str(dst_f), "saved_as": str(selected)})
+            reserved.add(selected)
+        planned_new.append({
+            "src": src_f, "dst": selected, "kind": kind,
+            "owner_thread_id": None, "owner_project_id": None,
+            "existed_before": kind == "overwrite_empty", "sha256_after": fmeta["sha256"],
+        })
 
-    return planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical
+    return planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, agent_files
 
 
 def _apply_live_locked(
@@ -1282,10 +1303,9 @@ def _apply_live_locked(
         source_threads=source_threads, resolutions=resolutions,
         converted=converted, provider=provider, update_existing=update_existing,
     )
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical = _plan_non_db_writes(
+    planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, agent_files = _plan_non_db_writes(
         manifest=manifest, extract_dir=extract_dir, codex_dst=codex_dst,
-        agents_dst=agents_dst, converted=converted, analysis=analysis, stamp=stamp,
+        agents_dst=agents_dst, converted=converted, analysis=analysis,
     )
 
     # Collect all directories we will need (including ALL roots of multi-root projects and mapped thread cwds!)
@@ -1474,8 +1494,9 @@ def _apply_live_locked(
         "backup_id": backup_id,
         "created_at": utc_now_iso(),
         "updated_at": utc_now_iso(),
-        "bundle_path": str(bundle),
+        "bundle_path": str(bundle.absolute()),
         "bundle_sha256": bundle_sha256,
+        "agent_files": agent_files,
         "target_codex_home": str(codex_dst.resolve()),
         "target_agents_skills_dir": str(agents_dst.resolve()),
         "project_root": str(proj_root.resolve()),
@@ -1852,10 +1873,9 @@ def import_codex(
                 source_threads=source_threads, resolutions=resolutions,
                 converted=converted, provider=provider, update_existing=update_existing,
             )
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-            planned_new, planned_ff, _, conflict_renames, skipped_identical = _plan_non_db_writes(
+            planned_new, planned_ff, _, conflict_renames, skipped_identical, _ = _plan_non_db_writes(
                 manifest=manifest, extract_dir=extract_dir, codex_dst=codex_dst,
-                agents_dst=agents_dst, converted=converted, analysis=analysis, stamp=stamp,
+                agents_dst=agents_dst, converted=converted, analysis=analysis,
             )
             backup_dir = None
             db_results = _preview_db_counts(

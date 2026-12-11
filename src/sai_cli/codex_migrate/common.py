@@ -420,13 +420,22 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
         return sha256_stream(stream, chunk_size)
 
 
+def is_migrated_copy_name(original: Path, candidate: Path) -> bool:
+    prefix = f"{original.stem}.migrated-"
+    if candidate.parent != original.parent or not candidate.name.startswith(prefix):
+        return False
+    if original.suffix:
+        return candidate.suffix == original.suffix
+    return "." not in candidate.name[len(prefix):] and len(candidate.name) > len(prefix)
+
+
 def matching_migrated_copy(original: Path, digest: str) -> Path | None:
     """Find the copy retained by import when the original filename conflicted."""
     if not original.parent.is_dir():
         return None
-    for sibling in original.parent.iterdir():
-        if (sibling.name.startswith(f"{original.stem}.migrated-") and sibling.suffix == original.suffix
-                and not is_link_or_reparse(sibling) and sibling.is_file() and sha256_file(sibling) == digest):
+    for sibling in sorted(original.parent.iterdir()):
+        if (is_migrated_copy_name(original, sibling) and not is_link_or_reparse(sibling)
+                and sibling.is_file() and sha256_file(sibling) == digest):
             return sibling
     return None
 
