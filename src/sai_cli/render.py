@@ -49,11 +49,12 @@ def follow_up_command(args: Namespace | None, *words: str) -> str:
     return shlex.join(follow_up_argv(args, *words))
 
 
-def prepare_error_recovery(error: SaiCliError, args: Namespace | None) -> None:
+def prepare_error_recovery(error: SaiCliError, args: Namespace | None, *, append_to_message: bool = True) -> None:
     """Bind once at the client boundary; downstream views retain that action."""
     if error.recovery_command and not error.recovery_argv:
         error.recovery_argv = follow_up_argv(args, *error.recovery_command)
-        error.message += "; run `" + shlex.join(error.recovery_argv) + "`"
+        if append_to_message:
+            error.message += "; run `" + shlex.join(error.recovery_argv) + "`"
 
 
 _COLUMNS = (

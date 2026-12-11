@@ -439,6 +439,35 @@ or Agent read-only surfaces, but it is not the final login-node CLI contract.
 A dedicated endpoint or surface-bound capability/token must enforce
 `LinuxShellAccess.ENABLED` before production CLI wrappers are enabled.
 
+## Recorded executions and metrics
+
+`jobs executions`, `jobs execution-nodes` and `jobs metrics` use the Identity
+resource token and `sai.compute.read` on three Portal routes.
+
+```text
+GET /v1/slurm/resource/jobs/{job_id}/executions
+GET /v1/slurm/resource/jobs/{job_id}/executions/{evidence_kind}/{evidence_id}/nodes
+GET /v1/slurm/resource/jobs/{job_id}/executions/{evidence_kind}/{evidence_id}/metrics
+```
+
+Each read requires `site_id` and `scope_type` and accepts `cluster_id` and the
+scope's account or workspace selector. The job ID retains its array task suffix,
+including `_0`. The execution list accepts `limit` (1 to 500, default 100) and
+the `cursor` returned as `next_cursor` by an earlier page. Its `jobs.executions/v1`
+items keep the decimal `db_index` string or null. Choose the matching execution
+before using its `evidence.kind`, `evidence.id` and `start_time` on either detail
+route. `execution_start` is the first whole Unix second on or after `start_time`.
+
+`jobs.execution-nodes/v1` gives node membership for that execution. Metric
+availability comes from `jobs.metrics/v1` for one `node_name` and `metric`. The
+metric query optionally narrows the execution's observed window with Unix-second
+`after` and `before`. For a GPU metric it can also select a full physical GPU UUID
+with `device_ref`. Each series retains its units, sampling interval, bucket
+width, virtual-point flag and points, including nulls. Metric `status` and
+`reason` distinguish complete, partial and unavailable observations. Access
+denial (403), stale evidence (404) and a changed allocation (409) reach the CLI
+as errors with the Portal code and reason.
+
 ## Show one job
 
 ```text

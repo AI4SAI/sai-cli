@@ -132,14 +132,12 @@ def _bounded_error(payload: object, *, status: int) -> tuple[str, str]:
 def _http_error(*, status: int, payload: object, request_id: str | None) -> SaiCliError:
     code, message = _bounded_error(payload, status=status)
     if status == 401:
-        return AuthenticationError(message, code=code, request_id=request_id)
-    if status == 403:
-        return ForbiddenError(message, code=code, request_id=request_id)
-    if status == 404:
-        return NotFoundError(message, code=code, request_id=request_id)
-    if status in {408, 429, 500, 502, 503, 504}:
-        return UnavailableError(message, code=code, request_id=request_id)
-    if status in {400, 405, 409, 410, 422}:
+        error = AuthenticationError(message, code=code)
+    elif status == 403:
+        error = ForbiddenError(message, code=code)
+    elif status == 404:
+        error = NotFoundError(message, code=code)
+    elif status in {400, 405, 409, 410, 422}:
         error = ConfigError(message, code=code)
         if status == 409 and code == "workspace_invitation_already_pending":
             detail = payload.get("detail") if isinstance(payload, dict) else None
@@ -147,8 +145,11 @@ def _http_error(*, status: int, payload: object, request_id: str | None) -> SaiC
             if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", identifier):
                 error.message = "An invitation is already pending; read its terms and status."
                 error.recovery_command = ("projects", "invitation", identifier)
-        return error
-    return UnavailableError(message, code=code, request_id=request_id)
+    else:
+        error = UnavailableError(message, code=code)
+    error.request_id = request_id
+    error.http_status = status
+    return error
 
 
 def _decode_json(

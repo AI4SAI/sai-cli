@@ -88,6 +88,38 @@ or expired relationships unknown. These reads do not establish task execution,
 device utilization or communication performance. Consume JSON directly; no
 terminal scraping or separate hardware probes are needed.
 
+## Read a job's recorded metrics
+
+Use `sai.compute.read` for the selected site and account scope. Keep the full
+job ID, including an array suffix such as `_0`, throughout these reads.
+
+```sh
+sai jobs executions "$JOB_ID" --site "$SITE"
+sai jobs execution-nodes "$JOB_ID" --site "$SITE" --evidence-kind "$KIND" \
+  --evidence-id "$EVIDENCE_ID" --execution-start "$START"
+sai jobs metrics "$JOB_ID" --site "$SITE" --evidence-kind "$KIND" \
+  --evidence-id "$EVIDENCE_ID" --execution-start "$START" --node-name "$NODE" --metric gpu.utilization
+```
+
+Pass `next_cursor` to `--cursor` for another page of executions. Match the
+requested execution, keeping its `db_index` as a string. Ask for a selection if
+several executions match. Use its `evidence.kind` and `evidence.id` for `KIND`
+and `EVIDENCE_ID`. Convert its UTC `start_time` to Unix seconds, rounding up a
+fractional second, for `START`. Choose `NODE` from that execution's `nodes`.
+Keep any account or cluster selector on subsequent requests.
+
+Read the requested metric on the selected node. `--after` and `--before` take
+Unix seconds. For one GPU, pass a complete physical `GPU-...` UUID from a
+returned GPU series as `--device-ref`. Keep each series' unit, sampling interval,
+bucket width, `virtual_points` and null samples. Report `partial` or `unavailable`
+with the returned `reason`. `coverage_unknown` leaves coverage unresolved. JSON
+includes the points. `--format table --points` expands them in human output.
+
+On stale evidence (404), list executions again and match the requested one.
+Report denied access (403) and changed node membership (409,
+`job_execution_nodes_changed`) with the returned error. Read metrics only for
+the executions and nodes the user selected.
+
 ## Complete a requested management task
 
 Read the exact operation's effect, arguments and readback before invoking it.
