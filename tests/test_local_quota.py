@@ -2,7 +2,11 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import pty
+import select
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -42,6 +46,62 @@ def invoke(env,*args):
     out,err=StringIO(),StringIO()
     code=main(list(args),environ=env,stdout=out,stderr=err)
     return code,out.getvalue(),err.getvalue()
+
+
+def _login_notice(directory, flags="-ilc", **env):
+    hook = Path(__file__).parents[1] / "site/shell/login_quota.sh"
+    master, tty = pty.openpty()
+    try:
+        # No command lookup is available to the profile fragment.
+        result = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", flags, 'source "$1"; source "$1"', "bash", str(hook)],
+            stdin=tty, stdout=tty, stderr=subprocess.PIPE, check=True, timeout=2,
+            env={"PATH": "", "XDG_RUNTIME_DIR": str(directory), "SSH_TTY": os.ttyname(tty), **env},
+        )
+        if "i" not in flags:
+            assert not result.stderr
+        return os.read(master, 4096).decode().splitlines() if select.select([master], [], [], 0)[0] else []
+    finally:
+        os.close(master)
+        os.close(tty)
+
+
+def test_ssh_login_warns_once_from_previous_native_quota_only(native_quota, tmp_path, monkeypatch):
+    env, target = native_quota
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("SAI_LOGIN_QUOTA_CACHE", "1")
+    assert not _login_notice(tmp_path)
+    for fields, dimension in (
+        ("80|100|0|-|79|0|100|-|", "空间"),
+        ("0|0|0|-|8000000000000000000|0|10000000000000000000|-|", "文件数"),
+        ("80|0|100|-|4|5|0|-|", "空间和文件数"),
+        ("79|100|0|-|3|0|5|-|", None),
+    ):
+        env["QUOTA_FIELDS"] = fields
+        assert invoke(env, "storage", "local-quota", "--format", "table", str(target))[0] == 0
+        lines = _login_notice(tmp_path)
+        if dimension is None:
+            assert not lines
+            continue
+        assert len(lines) == 1 and dimension in lines[0] and "80%" in lines[0]
+        assert not _login_notice(tmp_path, SSH_TTY="")
+        assert not _login_notice(tmp_path, SLURM_JOB_ID="42")
+        assert not _login_notice(tmp_path, "-ic")
+        for command in ("true", "scp -t file", "rsync --server"):
+            assert not _login_notice(tmp_path, "-lc", SSH_ORIGINAL_COMMAND=command)
+    assert len(Path(env["NATIVE_CALL"]).read_text().splitlines()) == 8
+
+
+def test_login_ignores_invalid_or_stale_quota_and_redirected_output(tmp_path):
+    cache = tmp_path / "sai-login-quota"
+    for line in (f"{int(time.time()) - 3601} space", "invalid inodes", f"{int(time.time())} unexpected"):
+        cache.write_text(line + "\n")
+        assert not _login_notice(tmp_path)
+    cache.write_text(f"{int(time.time())} inodes\n")
+    hook = Path(__file__).parents[1] / "site/shell/login_quota.sh"
+    quiet = subprocess.run(["bash", "--noprofile", "--norc", "-ilc", 'source "$1"', "bash", str(hook)],
+        capture_output=True, check=True, env={"SSH_TTY": "test", "XDG_RUNTIME_DIR": str(tmp_path)})
+    assert not quiet.stdout
 
 
 def test_local_path_uses_native_metadata_and_selected_counter_fields_without_portal(native_quota,monkeypatch):
