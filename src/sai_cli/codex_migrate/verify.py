@@ -10,7 +10,6 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-import zipfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +25,6 @@ from .common import (
     classify_sqlite_db,
     default_agents_skills_dir,
     default_codex_home,
-    ensure_safe_zip_member,
     is_link_or_reparse,
     is_windows_path,
     matching_migrated_copy,
@@ -37,7 +35,7 @@ from .common import (
     table_names,
 )
 from .export import export_codex, walk_safe_files
-from .importer import import_codex, rollback_migration
+from .importer import _extract_verified_bundle, import_codex, rollback_migration
 from . import journal
 from .rollout import decode_segment_header
 from .transfer import (
@@ -177,7 +175,7 @@ def _verify_offsets(hist_db: Path | None, seg_files: dict[str, Path], counts: di
                             issues.append(f"Segment {sid} history_base offset is not valid JSON")
 
 
-def _agent_asset_status(root: Path, rel: str, expected_hash: str, actual_files: dict[str, list[str]] | None) -> str:
+def _asset_status(root: Path, rel: str, expected_hash: str, actual_files: dict[str, list[str]] | None) -> str:
     if actual_files is None:
         # Old detached reports have no per-bundle paths. Only matching bytes prove the copy.
         original = assert_path_within_roots(root / assert_safe_rel_path(rel), [root])
@@ -187,7 +185,7 @@ def _agent_asset_status(root: Path, rel: str, expected_hash: str, actual_files: 
 
     candidates = actual_files.get(rel, [])
     if not isinstance(candidates, list) or not all(isinstance(item, str) for item in candidates):
-        raise MigrationError("Invalid Agent file paths in the restore report", code="invalid_journal")
+        raise MigrationError("Invalid asset paths in the restore report", code="invalid_journal")
     status = "missing"
     for actual in candidates:
         path = assert_path_within_roots(root / assert_safe_rel_path(actual), [root])
@@ -220,14 +218,14 @@ def _verify_against_bundle(
         "missing_projections": 0, "missing_db_memories": 0, "missing_goals": 0,
         "missing_assets": 0, "modified_agent_assets": 0,
     }
-    with zipfile.ZipFile(bpath, "r") as zf:
-        for info in zf.infolist():
-            ensure_safe_zip_member(info.filename, info)
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    with tempfile.TemporaryDirectory(prefix="sai-codex-verify-") as tmpdir:
+        manifest = _extract_verified_bundle(bpath, Path(tmpdir), databases_only=True)
         bundle_dbs: dict[str, str] = manifest.get("databases", {})
+        digest = sha256_file(bpath)
+        renames = (journal.codex_renames(codex_dst, only_digest=digest) if cold_cutover is None
+                   else cold_cutover["codex_renames_by_bundle"]).get(digest, {})
         actual_files = None
         if any(item["scope"] == "agents_skills" for item in manifest.get("files", [])):
-            digest = sha256_file(bpath)
             if cold_cutover is None:
                 by_bundle = journal.agent_file_evidence(codex_dst, agents_dst, bundle_paths=(bpath,), only_digest=digest)
                 actual_files = by_bundle.get(digest)
@@ -237,16 +235,14 @@ def _verify_against_bundle(
                     raise MigrationError("Invalid Agent file map in the restore report", code="invalid_journal")
                 actual_files = by_bundle.get(digest, {})
 
-        with tempfile.TemporaryDirectory(prefix="sai-codex-verify-") as tmpdir:
-            tdir = Path(tmpdir)
+        if bundle_dbs:
             for kind, db_name in bundle_dbs.items():
                 assert_safe_rel_path(db_name, code="unsafe_bundle")
                 if kind not in dbs:
                     missing["missing_databases"] += 1
                     issues.append(f"Target is missing migrated SQLite database class '{kind}' ({db_name})")
                     continue
-                sdb = tdir / db_name
-                sdb.write_bytes(zf.read(f"codex/{db_name}"))
+                sdb = Path(tmpdir) / "codex" / db_name
                 sconn = open_sqlite_readonly(sdb)
                 dconn = open_sqlite_readonly(dbs[kind])
                 try:
@@ -309,10 +305,13 @@ def _verify_against_bundle(
             if scope == "codex" and (rel in {"session_index.jsonl", "history.jsonl"} or classify_sqlite_db(Path(rel).name)):
                 continue
             if scope == "agents_skills":
-                status = _agent_asset_status(agents_dst.absolute(), rel, fmeta["sha256"], actual_files)
+                status = _asset_status(agents_dst.absolute(), rel, fmeta["sha256"], actual_files)
                 if status == "modified":
                     missing["modified_agent_assets"] += 1
                 if status != "missing":
+                    continue
+            elif rel in renames:
+                if _asset_status(codex_dst.resolve(), rel, fmeta["sha256"], renames) != "missing":
                     continue
             elif (codex_dst / rel).is_file():
                 continue
@@ -366,6 +365,7 @@ def _load_cold_cutover_mapping(codex_dst: Path) -> dict[str, Any] | None:
         "catalog_existed_before": bool(mapping.get("catalog_existed_before", False)),
         "preserved_projects": [str(x) for x in report.get("preserved_projects", []) if isinstance(x, str)],
         "extra_mappings": extras,
+        "codex_renames_by_bundle": mapping.get("codex_renames_by_bundle", {}),
         **({"agent_files_by_bundle": mapping["agent_files_by_bundle"]} if "agent_files_by_bundle" in mapping else {}),
     }
 

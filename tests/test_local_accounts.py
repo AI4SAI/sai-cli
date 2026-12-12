@@ -187,6 +187,17 @@ def test_submission_preview_keeps_unavailable_default_lookup_unknown_and_support
     assert invoke(env, "account", "preview", "-A", "bad\x1baccount")[0] == 2
 
 
+def test_preview_rejects_non_utf8_account_only_if_selected():
+    broken = os.fsdecode(b"proj-\xff")
+    env = {"PATH": "", "SBATCH_ACCOUNT": broken}
+    for options, label in [((), "SBATCH_ACCOUNT"), (("-A", broken), "--account")]:
+        code, out, error = invoke(env, "account", "preview", *options)
+        assert code == 2 and not out
+        assert label in json.loads(error)["error"]["message"]
+    code, out, error = invoke(env, "account", "preview", "-A", "proj-ok")
+    assert code == 0 and not error and json.loads(out)["selected_account"] == "proj-ok"
+
+
 def test_submission_preview_honors_sbatch_account_precedence_and_does_not_block_settled_choices(
     tree_client, tmp_path
 ):

@@ -181,7 +181,7 @@ _sai_install_prompt() {
     _SAI_PROMPT_USER=$(id -un 2>/dev/null) || return 0
     local _sai_decl
     _sai_decl=$(declare -p PROMPT_COMMAND 2>/dev/null || true)
-    if [[ $_sai_decl == 'declare -a '* ]]; then
+    if [[ $_sai_decl == 'declare -a'* ]]; then
         local _sai_item
         for _sai_item in "${PROMPT_COMMAND[@]}"; do
             if [[ $_sai_item == _sai_update_prompt ]]; then

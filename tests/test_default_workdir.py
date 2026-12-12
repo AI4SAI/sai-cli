@@ -256,7 +256,9 @@ def test_array_prompt_command_and_noninteractive_shells_are_preserved(tmp_path):
         input=(
             "PS1='P$?$'\\n\n"
             "hook_a() { local rc=$?; HOOK_A_SEEN=$rc; return $rc; }\n"
-            "PROMPT_COMMAND=(hook_a)\n"
+            "hook_b() { PS1='Custom> '; }\n"
+            "declare -ax PROMPT_COMMAND=(hook_a hook_b)\n"
+            f'source "{SCRIPT}"\n'
             f'source "{SCRIPT}"\n'
             "(exit 7)\n"
             'printf "SEEN=%s|BADGE=%s\\n" "$HOOK_A_SEEN" "$_SAI_PROMPT_BADGE"\n'
@@ -270,6 +272,7 @@ def test_array_prompt_command_and_noninteractive_shells_are_preserved(tmp_path):
     )
     assert proc.returncode == 0
     assert "SEEN=7|BADGE=[acct:org-example (default)] " in proc.stdout
+    assert "[acct:org-example (default)] Custom> " in proc.stderr
 
     # Non-interactive shell keeps PS1, PROMPT_COMMAND and stdout untouched.
     non_interactive = subprocess.run(
