@@ -12,6 +12,9 @@ def test_login_summary_runs_once_preserves_shell_and_passes_applied_account(tmp_
     command.chmod(0o755)
     for name in ("aliases.txt", "rules.bash", "status.bash", "notes.bash"):
         (tmp_path / name).write_text("HELP\n" if name.endswith(".txt") else f'echo {name}\n')
+    (tmp_path / "status.bash").write_text(
+        'bash -c \'[[ $SAI_LOGIN_QUOTA_CACHE == 1 ]] && echo status.bash\'\n'
+    )
     fragment = tmp_path / "login.bash"
     fragment.write_text(FRAGMENT.read_text().replace('/opt/sai/bin/sai', str(command))
                         .replace('/opt/sai/shell', str(tmp_path)))
@@ -21,7 +24,8 @@ def test_login_summary_runs_once_preserves_shell_and_passes_applied_account(tmp_
     env["HOSTNAME"] = "login-example"
     result = subprocess.run(['bash', '--noprofile', '--norc', '-ilc',
         '_SAI_LOGIN_ACCOUNT=org-example; source "$1"; source "$1"; '
-        'bash --noprofile --norc -ilc \'source "$1"\' bash "$1"; printf "SHELL-READY\\n"',
+        'bash --noprofile --norc -ilc \'source "$1"\' bash "$1"; '
+        '[[ -z ${SAI_LOGIN_QUOTA_CACHE-} ]] && printf "SHELL-READY\\n"',
         'bash', str(fragment)], env=env, text=True, capture_output=True, timeout=6)
     assert result.returncode == 0 and result.stdout.count('CALL:') == 1, result.stderr
     assert 'status --format tui --timeout 3 --account org-example' in result.stdout

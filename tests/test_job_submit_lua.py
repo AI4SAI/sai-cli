@@ -87,20 +87,19 @@ local research = new_job({
 })
 assert(slurm_job_submit(research, {}, 1000) == slurm.SUCCESS)
 assert(research.account == "personal-alice")
-assert(message_contains("计费账户：personal-alice"))
-assert(message_contains("显式指定，目录账户为 proj-research"))
-assert(#messages == 1 and not string.find(messages[1], string.char(10), 1, true))
+assert(#messages == 1 and messages[1] == "计费账户：personal-alice（显式指定，目录账户为 proj-research）")
 
 messages = {}
-local project = new_job({
-    work_dir = "/org/org-example/proj-research/run",
-    account = nil,
-    tres_per_node = "gres/gpu:4",
-})
-assert(slurm_job_submit(project, {}, 1000) == slurm.SUCCESS)
-assert(project.account == "proj-research")
-assert(message_contains("计费账户：proj-research"))
-assert(message_contains("按目录选择，默认账户为 personal-alice"))
+for i = 1, 1000 do
+    local project = new_job({
+        work_dir = "/org/org-example/proj-research/run",
+        account = i % 2 == 0 and "proj-research" or nil,
+        tres_per_node = "gres/gpu:4",
+    })
+    assert(slurm_job_submit(project, {}, 1000) == slurm.SUCCESS)
+    assert(project.account == "proj-research")
+end
+assert(#messages == 0)
 
 for _, suffix in ipairs({"run 1", "计算/输入文件", "results (final)", "data[1]", "./计算", "input/../计算", "run//output/"}) do
     local named_directory = new_job({
@@ -116,7 +115,6 @@ for _, suffix in ipairs({"run 1", "计算/输入文件", "results (final)", "dat
     assert(named_directory.account == "org-example")
 end
 
-messages = {}
 local org = new_job({
     work_dir = "/org/org-example/share/run",
     account = nil,
@@ -125,19 +123,8 @@ local org = new_job({
 })
 assert(slurm_job_submit(org, {}, 1000) == slurm.SUCCESS)
 assert(org.account == "org-example")
-assert(#messages == 1 and messages[1] == "计费账户：org-example（按目录选择）")
+assert(#messages == 0)
 
-messages = {}
-local explicit_same = new_job({
-    work_dir = "/org/org-example/proj-research/run",
-    account = "proj-research",
-    tres_per_node = "gres/gpu:4",
-})
-assert(slurm_job_submit(explicit_same, {}, 1000) == slurm.SUCCESS)
-assert(explicit_same.account == "proj-research")
-assert(#messages == 1 and messages[1] == "计费账户：proj-research（显式指定）")
-
-messages = {}
 local explicit_unrecognized = new_job({
     work_dir = "/scratch/unrecognized/run",
     account = "org-example",
@@ -145,9 +132,8 @@ local explicit_unrecognized = new_job({
 })
 assert(slurm_job_submit(explicit_unrecognized, {}, 1000) == slurm.SUCCESS)
 assert(explicit_unrecognized.account == "org-example")
-assert(#messages == 1 and messages[1] == "计费账户：org-example（显式指定，目录无法确定账户）")
+assert(#messages == 0)
 
-messages = {}
 local home = new_job({
     work_dir = "/home/alice/projects/run", -- public-scan: allow-test-vector
     account = nil,
@@ -156,12 +142,11 @@ local home = new_job({
 })
 assert(slurm_job_submit(home, {}, 1000) == slurm.SUCCESS)
 assert(home.account == "private-alice")
-assert(#messages == 1 and messages[1] == "计费账户：private-alice（按目录选择）")
+assert(#messages == 0)
 
-messages = {}
 local rejected_gpu = new_job({
     work_dir = "/org/org-example/proj-research/run",
-    account = nil,
+    account = "org-example",
     tres_per_node = "gres/gpu:3",
 })
 assert(slurm_job_submit(rejected_gpu, {}, 1000) == slurm.ESLURM_INVALID_GRES)
@@ -175,8 +160,7 @@ local alias = new_job({
 })
 assert(slurm_job_submit(alias, {}, 1000) == slurm.SUCCESS)
 assert(alias.account == "personal-alice")
-assert(message_contains("计费账户：personal-alice"))
-assert(message_contains("目录无法确定账户，沿用默认账户"))
+assert(#messages == 1 and messages[1] == "计费账户：personal-alice（目录无法确定账户，沿用默认账户）")
 """
     )
 
@@ -193,7 +177,7 @@ local unknown = new_job({
 })
 assert(slurm_job_submit(unknown, {}, 1000) == slurm.SUCCESS)
 assert(unknown.account == "org-example")
-assert(not message_contains("目录无法确定账户"))
+assert(#messages == 0)
 
 messages = {}
 local suspicious = new_job({
@@ -390,9 +374,7 @@ local current = {
 local workdir_only = {work_dir = "/org/org-example/proj-research/run"}
 assert(slurm_job_modify(workdir_only, current, {}, 1000) == slurm.SUCCESS)
 assert(workdir_only.account == "proj-research")
-assert(message_contains("计费账户：proj-research"))
-assert(message_contains("按新目录选择，原账户为 personal-alice"))
-assert(#messages == 1 and not string.find(messages[1], string.char(10), 1, true))
+assert(#messages == 0)
 
 messages = {}
 local explicit_only = {account = "proj-research"}
@@ -403,8 +385,7 @@ assert(slurm_job_modify(explicit_only, {
     tres_per_node = "gres/gpu:4",
 }, {}, 1000) == slurm.SUCCESS)
 assert(explicit_only.account == "proj-research")
-assert(message_contains("计费账户：proj-research"))
-assert(message_contains("显式指定，目录账户为 private-alice"))
+assert(#messages == 1 and messages[1] == "计费账户：proj-research（显式指定，目录账户为 private-alice）")
 
 messages = {}
 local both = {
@@ -413,21 +394,19 @@ local both = {
 }
 assert(slurm_job_modify(both, current, {}, 1000) == slurm.SUCCESS)
 assert(both.account == "personal-alice")
-assert(message_contains("计费账户：personal-alice"))
-assert(message_contains("显式指定，目录账户为 proj-research"))
+assert(#messages == 1 and messages[1] == "计费账户：personal-alice（显式指定，目录账户为 proj-research）")
 
 messages = {}
 local unresolved = {work_dir = "relative/run"}
 assert(slurm_job_modify(unresolved, current, {}, 1000) == slurm.SUCCESS)
 assert(unresolved.account == nil)
-assert(message_contains("计费账户：personal-alice"))
-assert(message_contains("目录无法确定账户，保留原账户"))
+assert(#messages == 0)
 
 -- Native array updates reuse the request across elements with different accounts.
 current.account = "org-example"
 assert(slurm_job_modify(unresolved, current, {}, 1000) == slurm.SUCCESS)
 assert(unresolved.account == nil)
-assert(message_contains("计费账户：org-example"))
+assert(#messages == 0)
 
 -- A matching WorkDir must not add a needless Account update to a running job.
 messages = {}

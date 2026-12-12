@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 import time
 from typing import Any, Mapping
 
@@ -145,6 +148,29 @@ def read_local_quota(args: argparse.Namespace, *, environ: Mapping[str, str]) ->
                       **quota})
 
 
+def _cache_login_warning(dimensions: str) -> None:
+    """Publish only the warning from the login profile's existing quota read."""
+    uid = os.geteuid()
+    root = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}")
+    path = root / "sai-login-quota"
+    try:
+        info = root.lstat()
+        if not root.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+            return
+        if not dimensions:
+            path.unlink(missing_ok=True)
+            return
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:
+            try:
+                stream.write(f"{int(time.time())} {dimensions}\n")
+                stream.flush()
+                os.replace(stream.name, path)
+            finally:
+                Path(stream.name).unlink(missing_ok=True)
+    except OSError:
+        return  # Losing a hint must never turn a successful quota read into a failure.
+
+
 def _size(value: str, *, limit: bool = False) -> str:
     number = int(value)
     if limit and number == 0:
@@ -178,6 +204,9 @@ def render_local_quota(result: LocalQuota, *, width: int = 80) -> str:
     else:
         lines = [_line(headings, widths), "-" * (sum(widths) + 8), *(_line(cells, widths) for cells in rows)]
     lines.insert(0, f"Disk quotas for project {value['native_project_id']}: {_path_text(value['path'])}")
-    for warning in evaluate_native_quota_item(value, source=value["source"], size_formatter=_size):
+    warnings = evaluate_native_quota_item(value, source=value["source"], size_formatter=_size)
+    if os.environ.get("SAI_LOGIN_QUOTA_CACHE") == "1":
+        _cache_login_warning(",".join(item.dimension for item in warnings))
+    for warning in warnings:
         lines.append(render_warning_line(warning))
     return "\n".join(lines) + "\n"

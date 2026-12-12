@@ -115,8 +115,6 @@ def test_submission_preview_matches_lua_policy_across_directories_and_explicit_o
             "Slurm authorizes and records the job account at submission."
         ) in table
 
-        # Verify exact agreement with the controller job_submit.lua record & user_msg on stderr.
-        prefix = json.dumps("计费账户：" + expected_account + "（", ensure_ascii=False)
         run_lua(
             _prelude(snapshot)
             + f"""
@@ -129,8 +127,6 @@ local job = new_job({{
 }})
 assert(slurm_job_submit(job, {{}}, 1000) == slurm.SUCCESS)
 assert(job.account == {json.dumps(expected_account)})
-assert(#messages == 1 and string.find(messages[1], {prefix}, 1, true) == 1)
-assert(not string.find(messages[1], string.char(10), 1, true))
 """
         )
 

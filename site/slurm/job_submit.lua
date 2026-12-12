@@ -135,48 +135,32 @@ local function apply_account_policy(job_desc, job_ptr)
     end
 
     local work_dir, username = job_desc.work_dir, job_desc.user_name
-    local fallback, label
     if job_ptr then
         work_dir = work_dir or job_ptr.work_dir
         username = job_ptr.user_name or username
-        fallback, label = job_ptr.account, "existing job account "
-    else
-        fallback, label = job_desc.default_account, "the Slurm default account "
     end
     local inferred = inferred_account(work_dir, username)
-    local explicit = nonempty(job_desc.account) and job_desc.account or nil
-    if explicit then
+    local explicit = job_desc.account
+    if nonempty(explicit) then
         if inferred and explicit ~= inferred then
             return true, explicit, "显式指定，目录账户为 " .. inferred
-        elseif not inferred then
-            return true, explicit, "显式指定，目录无法确定账户"
-        elseif not job_ptr then
-            return true, explicit, "显式指定"
         end
         return true
     end
-    if not nonempty(inferred) then
-        if nonempty(fallback) then
-            -- Slurm reuses array update requests; leave each job's account untouched.
-            if not job_ptr then job_desc.account = fallback end
-            local reason = job_ptr
-                and "目录无法确定账户，保留原账户"
-                or "目录无法确定账户，沿用默认账户"
-            return true, fallback, reason
-        end
-        slurm.user_msg("ERROR: SAI account policy: no explicit, path-derived, or " .. label .. "is available.")
-        return false
+    if inferred then
+        if not job_ptr or inferred ~= job_ptr.account then job_desc.account = inferred end
+        return true
     end
-    if not job_ptr or inferred ~= job_ptr.account then job_desc.account = inferred end
-    if nonempty(fallback) and fallback ~= inferred then
-        local reason = job_ptr
-            and "按新目录选择，原账户为 " .. fallback
-            or "按目录选择，默认账户为 " .. fallback
-        return true, inferred, reason
-    elseif not job_ptr then
-        return true, inferred, "按目录选择"
+    if job_ptr then
+        -- Slurm reuses array update requests; leave each job's account untouched.
+        if nonempty(job_ptr.account) then return true end
+    elseif nonempty(job_desc.default_account) then
+        job_desc.account = job_desc.default_account
+        return true, job_desc.account, "目录无法确定账户，沿用默认账户"
     end
-    return true
+    local label = job_ptr and "existing job account" or "the Slurm default account"
+    slurm.user_msg("ERROR: SAI account policy: no explicit, path-derived, or " .. label .. " is available.")
+    return false
 end
 
 local function resource_override_error(job_desc)
