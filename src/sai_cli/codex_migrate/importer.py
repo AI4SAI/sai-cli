@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
+import zlib
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,18 +82,33 @@ __all__ = ["import_codex", "rollback_migration"]
 # ---------------------------------------------------------------------------
 
 
-def _extract_verified_bundle(bundle: Path, extract_dir: Path) -> dict[str, Any]:
+def _extract_verified_bundle(bundle: Path, extract_dir: Path, *, databases_only: bool = False) -> dict[str, Any]:
+    """Check every member, staging only SQLite files for read-only verification."""
+    try:
+        return _read_bundle(bundle, extract_dir, databases_only=databases_only)
+    except (zipfile.BadZipFile, EOFError, zlib.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrationError("Cannot read the migration bundle. Check the ZIP or export it again.",
+                             code="corrupt_bundle") from exc
+
+
+def _read_bundle(bundle: Path, extract_dir: Path, *, databases_only: bool) -> dict[str, Any]:
     """Extract bundle enforcing full manifest <-> ZIP bijection and strict path boundaries."""
     extract_root = extract_dir.resolve()
     with zipfile.ZipFile(bundle, "r") as zf:
         if "manifest.json" not in zf.namelist():
             raise MigrationError("Bundle is missing manifest.json", code="invalid_bundle")
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        if manifest.get("schema") != BUNDLE_SCHEMA:
-            raise MigrationError(f"Unsupported bundle schema: {manifest.get('schema')}", code="invalid_bundle")
+        if not isinstance(manifest, dict) or manifest.get("schema") != BUNDLE_SCHEMA:
+            raise MigrationError("Unsupported bundle schema", code="invalid_bundle")
+        if not isinstance(manifest.get("files"), list) or not isinstance(manifest.get("databases", {}), dict):
+            raise MigrationError("Invalid bundle manifest", code="invalid_bundle")
+        databases = {f"codex/{name}" for name in manifest.get("databases", {}).values()}
 
         index: dict[str, dict[str, Any]] = {}
         for item in manifest.get("files", []):
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str)
+                                                     for k in ("scope", "rel_path", "archive_path")):
+                raise MigrationError("Invalid bundle file entry", code="invalid_bundle")
             scope = item.get("scope")
             rel = item.get("rel_path")
             arch = item.get("archive_path")
@@ -101,6 +118,8 @@ def _extract_verified_bundle(bundle: Path, extract_dir: Path) -> dict[str, Any]:
             arch_posix = assert_safe_rel_path(str(arch), code="unsafe_bundle")
             if arch_posix.as_posix() != f"{scope}/{rel_posix.as_posix()}":
                 raise MigrationError(f"Manifest archive_path mismatch: {arch!r}", code="unsafe_bundle")
+            if arch_posix.as_posix() in index:
+                raise MigrationError("Duplicate bundle file entry", code="corrupt_bundle")
             index[arch_posix.as_posix()] = item
 
         seen_members: set[str] = set()
@@ -121,18 +140,21 @@ def _extract_verified_bundle(bundle: Path, extract_dir: Path) -> dict[str, Any]:
             dest = extract_root.joinpath(*posix.parts)
             if not dest.resolve().is_relative_to(extract_root):
                 raise MigrationError(f"Archive member escapes staging root: {key!r}", code="unsafe_bundle")
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            stage = not databases_only or key in databases
+            if stage:
+                dest.parent.mkdir(parents=True, exist_ok=True)
             h, written = hashlib.sha256(), 0
-            with zf.open(info, "r") as r, dest.open("wb") as w:
+            with zf.open(info) as r, (dest.open("wb") if stage else contextlib.nullcontext()) as w:
                 for buf in iter(lambda: r.read(1024 * 1024), b""):
                     h.update(buf)
-                    w.write(buf)
+                    if w is not None:
+                        w.write(buf)
                     written += len(buf)
             meta = index[key]
-            if written != meta["size_bytes"] or h.hexdigest() != meta["sha256"]:
+            if written != meta.get("size_bytes") or h.hexdigest() != meta.get("sha256"):
                 raise MigrationError(f"Corrupt bundle member: {key}", code="corrupt_bundle")
 
-        missing = set(index) - seen_members
+        missing = (set(index) | databases) - seen_members
         if missing:
             raise MigrationError(f"Bundle missing manifest members: {sorted(missing)[0]}", code="corrupt_bundle")
     return manifest
@@ -1199,14 +1221,14 @@ def _plan_non_db_writes(
     agents_dst: Path,
     converted: dict[str, ConvertedSegment],
     analysis: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Path, Path, bool]], list[dict[str, str]], int, dict[str, str]]:
-    """Plan file mutations and retain the external Agent paths selected by this import."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Path, Path, bool]], list[dict[str, str]], int, dict[str, dict[str, str]]]:
+    """Plan file mutations and retain Agent destinations and renamed Codex assets."""
     planned_new: list[dict[str, Any]] = []
     planned_ff: list[dict[str, Any]] = []
     aux_pairs: list[tuple[Path, Path, bool]] = []
     conflict_renames: list[dict[str, str]] = []
     skipped_identical = 0
-    agent_files: dict[str, str] = {}
+    destinations: dict[str, dict[str, str]] = {"agents_skills": {}, "codex": {}}
 
     ff_tids: set[str] = analysis["fast_forward_tids"]
     conflicted_tids: set[str] = analysis["conflicted_tids"]
@@ -1256,8 +1278,8 @@ def _plan_non_db_writes(
         if scope == "agents_skills":
             assert_path_within_roots(dst_f, [agents_dst])
         selected, kind = _asset_destination(dst_f, src_f, fmeta["sha256"], reserved)
-        if scope == "agents_skills":
-            agent_files[rel] = selected.relative_to(agents_dst).as_posix()
+        if scope == "agents_skills" or selected != dst_f:
+            destinations[scope][rel] = selected.relative_to(roots[scope]).as_posix()
         if kind is None:
             skipped_identical += 1
             continue
@@ -1270,7 +1292,7 @@ def _plan_non_db_writes(
             "existed_before": kind == "overwrite_empty", "sha256_after": fmeta["sha256"],
         })
 
-    return planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, agent_files
+    return planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, destinations
 
 
 def _apply_live_locked(
@@ -1303,7 +1325,7 @@ def _apply_live_locked(
         source_threads=source_threads, resolutions=resolutions,
         converted=converted, provider=provider, update_existing=update_existing,
     )
-    planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, agent_files = _plan_non_db_writes(
+    planned_new, planned_ff, aux_pairs, conflict_renames, skipped_identical, destinations = _plan_non_db_writes(
         manifest=manifest, extract_dir=extract_dir, codex_dst=codex_dst,
         agents_dst=agents_dst, converted=converted, analysis=analysis,
     )
@@ -1496,7 +1518,8 @@ def _apply_live_locked(
         "updated_at": utc_now_iso(),
         "bundle_path": str(bundle.absolute()),
         "bundle_sha256": bundle_sha256,
-        "agent_files": agent_files,
+        "agent_files": destinations["agents_skills"],
+        "codex_renames": destinations["codex"],
         "target_codex_home": str(codex_dst.resolve()),
         "target_agents_skills_dir": str(agents_dst.resolve()),
         "project_root": str(proj_root.resolve()),

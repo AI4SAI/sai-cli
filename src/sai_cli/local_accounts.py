@@ -89,13 +89,13 @@ def select_submission_account(
 def _clean_explicit_account(value: str | None, *, label: str = "--account") -> str | None:
     if value is None:
         return None
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > 64
-        or any(char.isspace() or char in ",/|" or ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
-    ):
-        raise ConfigError(f"{label} must be a single valid Slurm account name")
+    message = f"{label} must be a single valid Slurm account name"
+    try:
+        clean = native_text(value, required=True)
+    except ContractError:
+        raise ConfigError(message) from None
+    if clean != value or len(value) > 64 or any(char.isspace() or char in ",/|" for char in value):
+        raise ConfigError(message)
     return value
 
 

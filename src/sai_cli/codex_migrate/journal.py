@@ -194,6 +194,36 @@ def _legacy_agent_manifests(journals: list[dict[str, Any]], bundle_paths: Sequen
     return manifests
 
 
+def codex_renames(codex_home: Path, *, only_digest: str | None = None) -> dict[str, dict[str, list[str]]]:
+    """Keep the selected conflict names even when an import reused an earlier copy."""
+    by_bundle: dict[str, dict[str, list[str]]] = {}
+    for entry in _completed_imports(codex_home):
+        digest = entry.get("bundle_sha256")
+        if not digest or (only_digest and digest != only_digest):
+            continue
+        renamed = entry.get("codex_renames")
+        if renamed is None:
+            # Earlier journals recorded writes but omitted reused files.
+            renamed = {}
+            root = Path(entry["target_codex_home"])
+            for record in entry.get("written_files", []):
+                path = Path(record["path"])
+                if not path.is_relative_to(root) or ".migrated-" not in path.name:
+                    continue
+                actual = path.relative_to(root)
+                stem, _, tail = actual.name.rpartition(".migrated-")
+                tag, _, suffix = tail.partition(".")
+                if stem and tag.split("-")[0] == record["sha256_after"][:16]:
+                    renamed[actual.with_name(stem + ("." + suffix if suffix else "")).as_posix()] = actual.as_posix()
+        for name, actual in renamed.items():
+            if not is_migrated_copy_name(Path(name), Path(actual)):
+                raise MigrationError("Invalid Codex conflict destination", code="invalid_journal")
+            paths = by_bundle.setdefault(digest, {}).setdefault(name, [])
+            if actual not in paths:
+                paths.append(actual)
+    return by_bundle
+
+
 def agent_file_evidence(
     codex_home: Path, skills_root: Path, *, bundle_paths: Sequence[Path] = (), only_digest: str | None = None,
     selected_journal: dict[str, Any] | None = None,
@@ -2059,6 +2089,7 @@ def _build_isolated_copy_rollback(
 
     cold_cutover_mapping = {
         "agent_files_by_bundle": agent_files,
+        "codex_renames_by_bundle": codex_renames(live_codex),
         "source_home": str(live_home),
         "source_codex_home": str(live_codex),
         "restored_codex_home": str(iso_codex),

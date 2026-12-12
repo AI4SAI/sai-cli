@@ -707,6 +707,60 @@ def test_verify_edited_conflict_renamed_agent_uses_its_actual_import_path(tmp_pa
     assert rc != 0 and report["bundle_check"]["missing_assets"] == 1, report
 
 
+@pytest.mark.parametrize("damage", ["truncate", "rewrite"])
+def test_import_and_verify_reject_corrupt_bundle(tmp_path, damage):
+    source = _seed_existing_target_server(tmp_path / "source")["target_codex"]
+    target = tmp_path / "target"
+    bundle, broken = tmp_path / "first.zip", tmp_path / "broken.zip"
+    cm.export_codex(output_path=bundle, codex_home=source, agents_skills_dir=tmp_path / "skills")
+    cm.import_codex(bundle_path=bundle, target_codex_home=target, apply=True)
+    if damage == "truncate":
+        broken.write_bytes(bundle.read_bytes()[:-32])
+    else:
+        with zipfile.ZipFile(bundle) as src, zipfile.ZipFile(broken, "w") as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name.endswith("/MEMORY.md"):
+                    data = data.swapcase()
+                dst.writestr(name, data)
+    before = _snapshot_tree_meta(target)
+    for action in [("verify", "--bundle", broken), ("import", broken, "--apply")]:
+        rc, report = _migrate_result(*action, "--codex-home", target)
+        assert rc == 1 and report["error"]["code"] == "corrupt_bundle", report
+    assert _snapshot_tree_meta(target) == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_follows_renamed_memory_across_replay_and_detached_rollback(tmp_path, legacy):
+    source = _seed_existing_target_server(tmp_path / "source")["target_codex"]
+    target = tmp_path / "target" / ".codex"
+    memory = Path("memories/MEMORY.md")
+    (target / memory).parent.mkdir(parents=True)
+    (target / memory).write_bytes(b"local notes\n")
+    bundle = tmp_path / "first.zip"
+    cm.export_codex(output_path=bundle, codex_home=source, agents_skills_dir=tmp_path / "skills")
+    dest = dict(target_codex_home=target, target_agents_skills_dir=tmp_path / "agents", apply=True)
+    initial = cm.import_codex(bundle_path=bundle, **dest)
+    actual = Path(initial["conflict_renames"][0]["saved_as"]).relative_to(target)
+    replay = cm.import_codex(bundle_path=bundle, **dest)
+    if legacy:
+        for result in (initial, replay):
+            path = Path(result["backup_dir"]) / "journal.json"
+            entry = json.loads(path.read_bytes())
+            entry.pop("codex_renames")
+            path.write_text(json.dumps(entry), encoding="utf-8")
+    (target / actual).write_bytes(b"edited notes\n")
+    restored = tmp_path / "copy"
+    cm.rollback_migration(Path(replay["backup_dir"]), restore_to=restored)
+    for root in (target, restored / "codex"):
+        args = ("verify", "--bundle", bundle, "--codex-home", root)
+        assert _migrate_result(*args)[0] == 0
+        (root / actual).unlink()
+        assert (root / memory).read_bytes() == b"local notes\n"
+        rc, report = _migrate_result(*args)
+        assert rc == 1 and report["bundle_check"]["missing_assets"] == 1
+
+
 def _make_local_ssh_runner(remote_home: Path, fail_chunk_once: str | None = None, abort_after_chunks: int | None = None):
     """Execute the exact remote shell commands emitted by upload_bundle/run_end_to_end locally."""
     state = {"chunks_seen": 0, "failed_once": False}
