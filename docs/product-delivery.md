@@ -271,15 +271,29 @@ the portable package up to the existing paired management contracts:
   navigation, structured argument errors and original-request recovery after
   an interrupted management write.
 
-The updated candidate is prepared from current main. It replaces the earlier
-candidate as the proposed publication input and requires qualification of its
-own frozen source and artifacts. Earlier installation and authorization evidence
-applies only to unchanged behavior. Publication still needs explicit maintainer
-approval for the reviewed artifacts. The
-[versioned release page](https://github.com/AI4SAI/sai-cli/releases) records
-published versions; a1/a2 tags and assets are preserved.
-Independent user-device first use and genuinely requested invitation
-or member changes remain separate acceptance work.
+The [0.2.0a3 release](https://github.com/AI4SAI/sai-cli/releases/tag/v0.2.0a3)
+provides the previous portable wheel and its checksums for rollback.
+
+### Accounts, job usage and Codex recovery in 0.2.0a4
+
+- Native queue reads support Slurm 26.11. Before submitting a job,
+  `sai account preview` explains which account wins and checks the selected
+  account argument. Sites can enable the charging-account badge in the Bash
+  prompt and the account selection notice in their Slurm submit hook. The
+  badge preserves the order of existing prompt hooks. (#61–#63, #66–#67, #74)
+- Human-readable quota views warn when byte or inode usage reaches 80% of a
+  configured limit. `sai storage directories --example conda --format table`
+  shows how to publish a versioned, read-only Conda environment on an
+  authorized organization share. (#64–#65, #68–#69)
+- `sai jobs executions`, `sai jobs execution-nodes` and `sai jobs metrics`
+  read recorded execution and sampling data from the paired Portal. The cost
+  view can sort estimates by effective amount or physical GPU-hours, and
+  displays recorded CPU, memory and GPU shares. (#71–#72)
+- `sai migrate codex` exports and imports sessions, previews an import and
+  can roll an incremental backup back into an isolated directory. That copy
+  retains project indexes and imported skills. `verify --bundle` checks the
+  archive against its manifest and follows the actual destinations of
+  conflict-renamed Agent and Codex files. (#70, #73–#74)
 
 API schema versions are independent of the client release version. Additive
 server fields remain ignored until modeled; incompatible contracts need paired
