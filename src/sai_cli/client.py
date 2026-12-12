@@ -158,11 +158,10 @@ class JobQuery:
             "states": ",".join(query.states) or None,
             "source_preference": "live",
         }
-        if not detail and include_limit:
+        if not detail:
             params["partition"] = query.partition
-            params["limit"] = query.limit
-        elif not detail:
-            params["partition"] = query.partition
+            if include_limit:
+                params["limit"] = query.limit
         return params
 
     def capability_request(
@@ -186,21 +185,14 @@ class JobQuery:
             if detail
             else None
         )
-        body: dict[str, object] = {
+        return {
             "operation": operation,
-            "site_id": query.site_id,
-            "cluster_id": query.cluster_id,
-            "scope_type": _SCOPES[query.scope],
-            "slurm_account_id": query.account_id,
-            "slurm_account_name": query.account_name,
+            **query.scope_parameters(),
             "partition": None if detail else query.partition,
             "states": list(query.states),
             "job_id": clean_job_id,
             "limit": query.limit if operation == "jobs.list" else None,
         }
-        if query.workspace_key is not None:
-            body["workspace_key"] = query.workspace_key
-        return body
 
 
 class PortalClient:
@@ -416,12 +408,8 @@ class PortalClient:
         if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", identifier):
             raise ConfigError("Web navigation requires a numeric job ID or numeric job_task ID")
         request = query.validated()
-        response = self._central_get("/v1/slurm/cli/jobs/" + quote(identifier, safe="") + "/web-context", query={
-            "site_id": request.site_id, "cluster_id": request.cluster_id, "scope_type": _SCOPES[request.scope],
-            "slurm_account_id": request.account_id, "slurm_account_name": request.account_name,
-            "source_preference": "live",
-            **({"workspace_key": request.workspace_key} if request.workspace_key is not None else {}),
-        })
+        response = self._central_get("/v1/slurm/cli/jobs/" + quote(identifier, safe="") + "/web-context",
+                                     query={**request.scope_parameters(), "source_preference": "live"})
         result = JobWebContext.from_payload(response.payload, request_id=response.request_id)
         result.require_request_binding(site_id=request.site_id, cluster_id=request.cluster_id, scope=_SCOPES[request.scope],
                                        account_id=request.account_id, workspace_key=request.workspace_key,
@@ -911,75 +899,46 @@ class PortalClient:
             request_id=response.request_id,
         )
 
-    def list_jobs(self, query: JobQuery) -> JobResult | SiteJobResult:
-        if self.site_transport is not None:
-            return self._site_jobs(query)
+    def _portal_job_response(self, request: JobQuery, *, job_id: str | None,
+                             include_estimate: bool = False) -> JsonResponse:
         path = "/v1/slurm/cli/jobs" if self._cli_surface_enabled else "/v1/slurm/jobs"
-        capability_request = (
-            query.capability_request(operation="jobs.list")
-            if self._cli_surface_enabled
-            else None
+        params = request.parameters(detail=job_id is not None)
+        if job_id is not None:
+            path += "/" + quote(job_id, safe="")
+            if include_estimate:
+                params["include_estimate"] = "true"
+        operation = "jobs.detail" if job_id is not None else "jobs.list"
+        return self._authorized_get(
+            path, query=params,
+            capability_request=(request.capability_request(operation=operation, job_id=job_id)
+                                if self._cli_surface_enabled else None),
         )
-        response = self._authorized_get(
-            path,
-            query=query.parameters(),
-            capability_request=capability_request,
-        )
-        result = JobResult.from_payload(
-            response.payload,
-            request_id=response.request_id,
-        )
-        request = query.validated()
+
+    def _jobs(self, query: JobQuery, *, job_id: str | None = None) -> JobResult | SiteJobResult:
+        if self.site_transport is not None:
+            return self._site_jobs(query, job_id=job_id)
+        request = query.validated(detail=job_id is not None)
+        response = self._portal_job_response(request, job_id=job_id)
+        result = JobResult.from_payload(response.payload, request_id=response.request_id)
         result.require_request_binding(
-            site_id=request.site_id,
-            cluster_id=request.cluster_id,
-            scope=_SCOPES[request.scope],
-            request_id=response.request_id,
-            account_name=request.account_name, states=request.states,
-            partition=request.partition, limit=request.limit,
+            site_id=request.site_id, cluster_id=request.cluster_id,
+            scope=_SCOPES[request.scope], request_id=response.request_id,
+            account_name=request.account_name, states=request.states, job_id=job_id,
+            partition=request.partition, limit=request.limit if job_id is None else None,
         )
         return result
 
+    def list_jobs(self, query: JobQuery) -> JobResult | SiteJobResult:
+        return self._jobs(query)
+
     def show_job(self, job_id: str, query: JobQuery) -> JobResult | SiteJobResult:
         clean_job_id = clean_token(job_id, field="job ID", required=True, maximum=64) or ""
-        if self.site_transport is not None:
-            return self._site_jobs(query, job_id=clean_job_id)
-        prefix = "/v1/slurm/cli/jobs" if self._cli_surface_enabled else "/v1/slurm/jobs"
-        path = f"{prefix}/{quote(clean_job_id, safe='')}"
-        capability_request = (
-            query.capability_request(
-                operation="jobs.detail",
-                job_id=clean_job_id,
-            )
-            if self._cli_surface_enabled
-            else None
-        )
-        response = self._authorized_get(
-            path,
-            query=query.parameters(detail=True),
-            capability_request=capability_request,
-        )
-        result = JobResult.from_payload(response.payload, request_id=response.request_id)
-        request = query.validated(detail=True)
-        result.require_request_binding(
-            site_id=request.site_id,
-            cluster_id=request.cluster_id,
-            scope=_SCOPES[request.scope],
-            request_id=response.request_id,
-            account_name=request.account_name, states=request.states, job_id=clean_job_id,
-        )
-        return result
+        return self._jobs(query, job_id=clean_job_id)
 
     def job_cost(self, job_id: str, query: JobQuery) -> JobCostResult:
         clean_job_id = clean_token(job_id, field="job ID", required=True, maximum=64) or ""
         request = query.validated(detail=True)
-        prefix = "/v1/slurm/cli/jobs" if self._cli_surface_enabled else "/v1/slurm/jobs"
-        response = self._authorized_get(
-            f"{prefix}/{quote(clean_job_id, safe='')}",
-            query={**request.parameters(detail=True), "include_estimate": "true"},
-            capability_request=(request.capability_request(operation="jobs.detail", job_id=clean_job_id)
-                                if self._cli_surface_enabled else None),
-        )
+        response = self._portal_job_response(request, job_id=clean_job_id, include_estimate=True)
         result = JobCostResult.from_payload(response.payload, request_id=response.request_id)
         result.observation.require_request_binding(
             site_id=request.site_id, cluster_id=request.cluster_id,
