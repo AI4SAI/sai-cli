@@ -100,9 +100,11 @@ When a GPU TRES is requested, the submit hook applies these rules:
    exemption set.
 
 For all submissions, retain an explicit account; otherwise select the account
-from canonical `work_dir`, then the Slurm default. Explain the selected account
-and its selection source on accepted submissions, and reject when no account is
-available. `sai account preview` evaluates `sbatch` precedence locally before
+from canonical `work_dir`, then the Slurm default. Normal explicit-account and
+directory-derived selections stay quiet. Emit a billing-account notice only on
+default fallback or when an explicit account conflicts with the directory-derived
+account. Reject when no account is available. `sai account preview` evaluates
+`sbatch` precedence locally before
 submission (`-A`/`--account`, `SBATCH_ACCOUNT`, effective working directory,
 then native Slurm default; script `#SBATCH` headers are not parsed), keeping
 unavailable native default lookups unknown and marking the result as a preview
@@ -235,10 +237,11 @@ directory-derived, default or previous account for comparison. For example:
 计费账户：personal-alice（显式指定，目录账户为 proj-research）
 ```
 
-Accepted submissions always emit one notice naming the selected account and its
-source (`显式指定`, `按目录选择`, or `目录无法确定账户，沿用默认账户`), including
-comparison context when the explicit, directory-derived or default accounts
-differ. Rejected submissions emit only the policy rejection. On job
+Accepted submissions emit a billing-account notice only on default fallback or
+an explicit account conflicting with the directory-derived account. The notice
+names the selected account and its reason, including comparison context for a
+conflict. Normal explicit-account and directory-derived selections stay quiet.
+Rejected submissions emit only the policy rejection. On job
 modifications, matching `WorkDir` and unrelated updates stay quiet. Account restriction notices
 also use short Chinese reasons, such as `SAI账户 org-example：资金不足`.
 The selected account identifies where charges will accrue if the job runs.
